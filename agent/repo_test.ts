@@ -64,3 +64,22 @@ Deno.test("parseGitRemoteUrl returns null for garbage", () => {
   assertEquals(parseGitRemoteUrl("not a url"), null);
   assertEquals(parseGitRemoteUrl(""), null);
 });
+
+Deno.test("parseGitRemoteUrl accepts an https remote on an extra host (the claw proxy)", () => {
+  assertEquals(
+    parseGitRemoteUrl("https://claw.example.com/dtinth/claw.git", ["claw.example.com"]),
+    {
+      owner: "dtinth",
+      repo: "claw",
+    },
+  );
+  assertEquals(parseGitRemoteUrl("https://claw.example.com/dtinth/claw.git"), null);
+  assertEquals(
+    parseGitRemoteUrl("https://clawXexample.com/dtinth/claw.git", ["claw.example.com"]),
+    null,
+  );
+  assertEquals(
+    parseGitRemoteUrl("http://claw.example.com/dtinth/claw.git", ["claw.example.com"]),
+    null,
+  );
+});

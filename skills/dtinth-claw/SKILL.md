@@ -71,7 +71,15 @@ way, run `claw setup --local` once in that worktree: it installs a repo-local gi
 that calls `claw token` directly, so a plain `git push` works without any wrapper. `gh` commands are
 unaffected by this guard and still go through `claw exec -- gh ...`.
 
-## Watching for new issue/PR comments
+**Claude Code on the web / Claude Duet (proxy mode)**: in these sandboxes
+(`CLAUDE_CODE_REMOTE=true`) anything sent to `github.com` gets Claude's own token swapped in, so
+claw switches to proxy mode by itself. Keep using `claw exec -- gh ...` and `claw exec -- git ...`
+exactly as above: `gh` then talks to the claw server as a GitHub Enterprise host and `git` remotes
+are rewritten to it, and claw forwards to GitHub as dtinth-claw[bot]. Don't use a bare `gh` or
+`git push` against GitHub there — it would act as dtinth through Claude's integration, not as claw.
+For a plain `git push` without the wrapper, run `claw setup --local` once in the repo. `claw doctor`
+prints which mode is on. If `gh` complains it can't find the repo, pass `--repo owner/repo` to
+`claw exec`.
 
 `claw read <issue>` fetches the current backlog once, prints each comment as a JSON line, and exits.
 `claw long-poll <issue> --after <id>` does the same fetch but blocks — retrying on an interval,

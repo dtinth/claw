@@ -1228,3 +1228,156 @@ Deno.test("unknown command exits 1 with help text", async () => {
   assertEquals(code, 1);
   assertStringIncludes(stderr.join(""), "frobnicate");
 });
+
+// --- proxy mode -----------------------------------------------------------
+
+async function proxyModeEnv(extra: Record<string, string> = {}) {
+  const configDir = await Deno.makeTempDir();
+  await Deno.writeTextFile(
+    `${configDir}/grants.json`,
+    JSON.stringify({ "dtinth/claw": "the.jwt" }),
+  );
+  return {
+    HOME: "/home/dtinth",
+    CLAW_BASE_URL: "https://claw.example.com",
+    CLAW_CONFIG_DIR: configDir,
+    CLAW_CACHE_DIR: await Deno.makeTempDir(),
+    CLAUDE_CODE_REMOTE: "true",
+    ...extra,
+  };
+}
+
+Deno.test("exec (proxy mode): points gh and git at the claw server, mints nothing", async () => {
+  const { rt, spawnCalls, fetchCalls } = makeFakeRuntime({
+    env: await proxyModeEnv({ CLAW_REPO: "dtinth/claw" }),
+  });
+  const code = await runCli(["exec", "--", "gh", "pr", "view"], rt);
+  assertEquals(code, 0);
+  assertEquals(fetchCalls, []);
+  const env = spawnCalls[0]!.env;
+  assertEquals(env.GH_HOST, "claw.example.com");
+  assertEquals(env.GH_ENTERPRISE_TOKEN, "the.jwt");
+  assertEquals(env.GH_REPO, "claw.example.com/dtinth/claw");
+  assertEquals(env.GH_TOKEN, undefined);
+  assertEquals(env.GIT_CONFIG_KEY_0, "url.https://claw.example.com/dtinth/claw.git.insteadOf");
+});
+
+Deno.test("exec (proxy mode): CLAW_PROXY=0 falls back to minting a GH_TOKEN", async () => {
+  const { rt, spawnCalls } = makeFakeRuntime({
+    env: await proxyModeEnv({ CLAW_REPO: "dtinth/claw", CLAW_PROXY: "0" }),
+    fetchHandler: () =>
+      jsonResponse({
+        token: "ghs_execd",
+        expires_at: "2026-07-21T01:00:00Z",
+        repository: "dtinth/claw",
+        permissions: {},
+      }),
+  });
+  await runCli(["exec", "--", "git", "push"], rt);
+  assertEquals(spawnCalls[0]!.env.GH_TOKEN, "ghs_execd");
+  assertEquals(spawnCalls[0]!.env.GH_HOST, undefined);
+});
+
+Deno.test("exec (proxy mode): the repo resolves from an origin remote on the claw host", async () => {
+  const { rt, spawnCalls } = makeFakeRuntime({
+    env: await proxyModeEnv(),
+    commandOutputs: {
+      "git remote get-url origin": {
+        code: 0,
+        stdout: "https://claw.example.com/dtinth/claw.git\n",
+      },
+    },
+  });
+  const code = await runCli(["exec", "--", "git", "push"], rt);
+  assertEquals(code, 0);
+  assertEquals(spawnCalls[0]!.env.CLAW_REPO, "dtinth/claw");
+});
+
+Deno.test("token (proxy mode): prints the grant JWT, which is what the proxy takes", async () => {
+  const { rt, stdout, fetchCalls } = makeFakeRuntime({
+    env: await proxyModeEnv({ CLAW_REPO: "dtinth/claw" }),
+  });
+  const code = await runCli(["token"], rt);
+  assertEquals(code, 0);
+  assertEquals(stdout.join(""), "the.jwt\n");
+  assertEquals(fetchCalls, []);
+});
+
+Deno.test("setup (proxy mode): nothing to do globally, touches no git config", async () => {
+  const { rt, commandCalls, stdout } = makeFakeRuntime({ env: await proxyModeEnv() });
+  const code = await runCli(["setup"], rt);
+  assertEquals(code, 0);
+  assertEquals(commandCalls, []);
+  assertStringIncludes(stdout.join(""), "claw setup --local");
+});
+
+Deno.test("setup --local (proxy mode): rewrites this repo's remotes and installs the proxy's helper", async () => {
+  const helper =
+    '!f() { test "$1" = get || return 0; echo username=x-claw-grant; echo "password=$(claw token --repo dtinth/claw)"; }; f';
+  const key = "url.https://claw.example.com/dtinth/claw.git.insteadOf";
+  const credKey = "credential.https://claw.example.com.helper";
+  const calls = [
+    `git config --local --replace-all ${key} https://github.com/dtinth/claw.git`,
+    `git config --local --add ${key} https://github.com/dtinth/claw`,
+    `git config --local --add ${key} git@github.com:dtinth/claw.git`,
+    `git config --local --add ${key} git@github.com:dtinth/claw`,
+    `git config --local --replace-all ${credKey} `,
+    `git config --local --add ${credKey} ${helper}`,
+  ];
+  const { rt, commandCalls } = makeFakeRuntime({
+    env: await proxyModeEnv(),
+    commandOutputs: Object.fromEntries(calls.map((c) => [c, { code: 0 }])),
+  });
+  const code = await runCli(["setup", "--local", "--repo", "dtinth/claw"], rt);
+  assertEquals(code, 0);
+  assertEquals(commandCalls.map((c) => [c.cmd, ...c.args].join(" ")), calls);
+});
+
+Deno.test("setup --local (proxy mode): stops at the first failing git config call", async () => {
+  const { rt, commandCalls, stderr } = makeFakeRuntime({ env: await proxyModeEnv() });
+  const code = await runCli(["setup", "--local", "--repo", "dtinth/claw"], rt);
+  assertEquals(code, 1);
+  assertEquals(commandCalls.length, 1);
+  assertStringIncludes(stderr.join(""), "git config");
+});
+
+Deno.test("setup --local (proxy mode): refuses an http server, which gh can't use", async () => {
+  const { rt, stderr } = makeFakeRuntime({
+    env: await proxyModeEnv({ CLAW_BASE_URL: "http://localhost:8000" }),
+  });
+  const code = await runCli(["setup", "--local", "--repo", "dtinth/claw"], rt);
+  assertEquals(code, 1);
+  assertStringIncludes(stderr.join(""), "https");
+});
+
+Deno.test("doctor (proxy mode): reports the mode and checks git is new enough, not the github.com helper", async () => {
+  const { rt, stdout, commandCalls } = makeFakeRuntime({
+    env: await proxyModeEnv(),
+    commandOutputs: {
+      "git --version": { code: 0, stdout: "git version 2.43.0\n" },
+      "gh --version": { code: 0, stdout: "gh version 2.89.0\n" },
+    },
+  });
+  const code = await runCli(["doctor"], rt);
+  assertEquals(code, 0);
+  const output = stdout.join("");
+  assertMatch(output, /mode: proxy/);
+  assertMatch(output, /proxy host: claw\.example\.com/);
+  assertEquals(
+    commandCalls.some((c) => c.args.includes("credential.https://github.com.helper")),
+    false,
+  );
+});
+
+Deno.test("doctor (proxy mode): fails on a git too old for GIT_CONFIG_COUNT", async () => {
+  const { rt, stdout } = makeFakeRuntime({
+    env: await proxyModeEnv(),
+    commandOutputs: {
+      "git --version": { code: 0, stdout: "git version 2.30.2\n" },
+      "gh --version": { code: 0, stdout: "gh version 2.89.0\n" },
+    },
+  });
+  const code = await runCli(["doctor"], rt);
+  assertEquals(code, 1);
+  assertMatch(stdout.join(""), /too old for proxy mode/);
+});
