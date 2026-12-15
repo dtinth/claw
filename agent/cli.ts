@@ -22,6 +22,15 @@ import {
   runLongPoll,
 } from "./read.ts";
 import { type Paths, resolvePaths } from "./paths.ts";
+import {
+  clawTokenProxyHelper,
+  credentialHelperKey,
+  githubRemoteUrls,
+  insteadOfKey,
+  proxyExecEnv,
+  proxyHost,
+  resolveProxyMode,
+} from "./proxy_mode.ts";
 import { resolveRepo } from "./resolve_repo.ts";
 import { getToken } from "./token.ts";
 import { createUploadClient } from "./upload_client.ts";
@@ -42,8 +51,10 @@ const HELP_TEXT = `claw — mint repo-scoped GitHub tokens from a claw JWT
 Usage:
   claw grant [<jwt>]                    Save a claw JWT (paste it, or pipe it via stdin)
   claw set server <url>                 Save the claw server URL (or print it, with no <url>)
-  claw token [--repo owner/repo]        Print a token for the repo (mint or reuse the cache)
-  claw exec [--repo owner/repo] -- CMD  Run CMD with GH_TOKEN and CLAW_REPO set
+  claw token [--repo owner/repo]        Print a token for the repo (mint or reuse the cache;
+                                         in proxy mode, the grant JWT the proxy takes)
+  claw exec [--repo owner/repo] -- CMD  Run CMD with GH_TOKEN and CLAW_REPO set (in proxy mode,
+                                         with gh and git pointed at the claw server instead)
   claw read <issue> [--repo owner/repo] [--authors a,b] [--after id] [--before id]
                                          Print currently-relayed comments once, one JSON per line
   claw long-poll <issue> [--repo owner/repo] [--authors a,b] [--after id] [--interval 10] [--timeout secs]
@@ -65,6 +76,10 @@ Usage:
 
 Repo resolution: --repo, then $CLAW_REPO, then the git origin remote.
 Server resolution: $CLAW_BASE_URL, then the config file (\`claw set server <url>\`).
+
+Proxy mode (gh and git go through the claw server, authenticated by the grant JWT):
+  on inside Claude Code on the web / Claude Duet (CLAUDE_CODE_REMOTE=true), where the
+  sandbox takes over github.com; force it with CLAW_PROXY=1 or CLAW_PROXY=0.
 
 Config:
   CLAW_CONFIG_DIR          grants.json/config.json directory (default: \${XDG_CONFIG_HOME:-~/.config}/claw)
@@ -161,6 +176,15 @@ async function resolveBaseUrlValue(rt: Runtime, paths: Paths): Promise<string | 
   return config.baseUrl;
 }
 
+/** The claw server's host, whose GitHub proxy also serves `https://<host>/owner/repo` remotes. */
+function serverHosts(baseUrl: string): string[] {
+  try {
+    return [new URL(baseUrl).host];
+  } catch {
+    return [];
+  }
+}
+
 interface Context {
   paths: Paths;
   grants: Record<string, string>;
@@ -180,6 +204,7 @@ async function resolveContext(repoFlag: string | undefined, rt: Runtime): Promis
     ...(repoFlag !== undefined ? { explicit: repoFlag } : {}),
     env: rt.env,
     getGitRemoteUrl: () => getGitRemoteUrl(rt),
+    remoteHosts: serverHosts(baseUrl),
   });
   const grants = await loadGrants(`${paths.configDir}/grants.json`);
   return { paths, grants, repo, baseUrl };
@@ -793,6 +818,11 @@ async function cmdUpload(args: string[], rt: Runtime): Promise<number> {
 async function cmdToken(args: string[], rt: Runtime): Promise<number> {
   const { repo: repoFlag } = extractRepoFlag(args);
   const context = await resolveContext(repoFlag, rt);
+  if (resolveProxyMode(rt.env).enabled) {
+    // The proxy authenticates with the grant itself and mints on its side.
+    rt.stdout(findGrant(context.grants, context.repo) + "\n");
+    return 0;
+  }
   const { token } = await getToken({
     repo: context.repo,
     grants: context.grants,
@@ -814,6 +844,17 @@ async function cmdExec(args: string[], rt: Runtime): Promise<number> {
   }
   const command = rest.slice(sepIndex + 1);
   const context = await resolveContext(repoFlag, rt);
+  const [bin, ...binArgs] = command;
+  if (resolveProxyMode(rt.env).enabled) {
+    const env = proxyExecEnv({
+      baseUrl: context.baseUrl,
+      repo: context.repo,
+      jwt: findGrant(context.grants, context.repo),
+      env: rt.env,
+    });
+    const result = await rt.spawnInteractive(bin!, binArgs, env);
+    return result.code;
+  }
   const { token } = await getToken({
     repo: context.repo,
     grants: context.grants,
@@ -822,7 +863,6 @@ async function cmdExec(args: string[], rt: Runtime): Promise<number> {
     fetch: rt.fetch,
     now: rt.now(),
   });
-  const [bin, ...binArgs] = command;
   const result = await rt.spawnInteractive(bin!, binArgs, {
     GH_TOKEN: token,
     CLAW_REPO: context.repo,
@@ -833,6 +873,10 @@ async function cmdExec(args: string[], rt: Runtime): Promise<number> {
 async function cmdSetup(args: string[], rt: Runtime): Promise<number> {
   const { repo: repoFlag, rest } = extractRepoFlag(args);
   const local = rest.includes("--local");
+
+  if (resolveProxyMode(rt.env).enabled) {
+    return await setupProxy(local, repoFlag, rt);
+  }
 
   if (local) {
     const repo = await resolveRepo({
@@ -901,6 +945,64 @@ async function cmdSetup(args: string[], rt: Runtime): Promise<number> {
   return 0;
 }
 
+/** Run `git config` calls in order, stopping at (and reporting) the first failure. */
+async function gitConfigAll(rt: Runtime, calls: string[][]): Promise<number> {
+  for (const args of calls) {
+    const result = await rt.runCommand("git", ["config", ...args]);
+    if (result.code !== 0) {
+      rt.stderr(`claw: \`git config ${args.join(" ")}\` failed: ${result.stderr}\n`);
+      return result.code;
+    }
+  }
+  return 0;
+}
+
+/**
+ * `claw setup` in proxy mode. Globally there is nothing to wire: `claw exec`
+ * hands git its config through the environment. With `--local`, this repo's
+ * github.com remote is rewritten to the proxy and the proxy's credential
+ * helper asks `claw token` for the grant, so plain `git push` works here.
+ */
+async function setupProxy(local: boolean, repoFlag: string | undefined, rt: Runtime) {
+  if (!local) {
+    rt.stdout(
+      "claw: proxy mode — nothing to set up globally. `claw exec -- git ...` and\n" +
+        "`claw exec -- gh ...` point git and gh at the claw server for that one command.\n" +
+        "For plain `git push` in one repo, run `claw setup --local` there.\n",
+    );
+    return 0;
+  }
+  const paths = resolvePaths(rt.env);
+  const baseUrl = await resolveBaseUrlValue(rt, paths);
+  if (!baseUrl) {
+    throw new Error(
+      "no claw server configured — export CLAW_BASE_URL, or run `claw set server <url>`",
+    );
+  }
+  const host = proxyHost(baseUrl);
+  const repo = await resolveRepo({
+    ...(repoFlag !== undefined ? { explicit: repoFlag } : {}),
+    env: rt.env,
+    getGitRemoteUrl: () => getGitRemoteUrl(rt),
+    remoteHosts: [host],
+  });
+  const [firstUrl, ...otherUrls] = githubRemoteUrls(repo);
+  // --replace-all first, so re-running doesn't pile up duplicates.
+  const code = await gitConfigAll(rt, [
+    ["--local", "--replace-all", insteadOfKey(host, repo), firstUrl!],
+    ...otherUrls.map((url) => ["--local", "--add", insteadOfKey(host, repo), url]),
+    ["--local", "--replace-all", credentialHelperKey(host), ""],
+    ["--local", "--add", credentialHelperKey(host), clawTokenProxyHelper(repo)],
+  ]);
+  if (code !== 0) return code;
+  rt.stdout(
+    `claw: proxy mode — this repo's github.com/${repo} remotes now go through ${host},\n` +
+      `and git asks \`claw token --repo ${repo}\` for the grant. Plain \`git push\`/\`git fetch\`\n` +
+      "work here without `claw exec`; gh still needs `claw exec -- gh ...`.\n",
+  );
+  return 0;
+}
+
 async function cmdDoctor(_args: string[], rt: Runtime): Promise<number> {
   let ok = true;
   const lines: string[] = [];
@@ -935,44 +1037,70 @@ async function cmdDoctor(_args: string[], rt: Runtime): Promise<number> {
     }
   }
 
-  const globalHelper = await rt.runCommand("git", [
-    "config",
-    "--global",
-    "--get-all",
-    GITHUB_HELPER_KEY,
-  ]);
-  const localHelper = await rt.runCommand("git", [
-    "config",
-    "--local",
-    "--get-all",
-    GITHUB_HELPER_KEY,
-  ]);
-  const helperEntries = [
-    ...localHelper.stdout.split("\n").map((v) => v.trim()).filter(Boolean).map((value) => (
-      { scope: "local" as const, value }
-    )),
-    ...globalHelper.stdout.split("\n").map((v) => v.trim()).filter(Boolean).map((value) => (
-      { scope: "global" as const, value }
-    )),
-  ];
-  const matched = helperEntries.find(
-    (e) => isGhCredentialHelper(e.value) || isClawTokenHelper(e.value),
-  );
-  if (matched) {
-    lines.push(`ok    git credential helper (${matched.scope}): ${matched.value}`);
-  } else if (helperEntries.length > 0) {
-    ok = false;
-    lines.push(
-      `FAIL  git credential helper is ${
-        JSON.stringify(helperEntries.map((e) => e.value))
-      }, expected a gh or \`claw token\`-based helper — run \`claw setup\` (or \`claw setup --local\`)`,
-    );
+  const proxyMode = resolveProxyMode(rt.env);
+  if (proxyMode.enabled) {
+    lines.push(`ok    mode: proxy — gh and git go through the claw server (${proxyMode.reason})`);
+    if (baseUrl) {
+      try {
+        lines.push(`ok    proxy host: ${proxyHost(baseUrl)}`);
+      } catch (error) {
+        ok = false;
+        lines.push(`FAIL  ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    // `claw exec` passes git its config via GIT_CONFIG_COUNT, new in git 2.31.
+    const git = await rt.runCommand("git", ["--version"]);
+    const version = /(\d+)\.(\d+)/.exec(git.stdout);
+    if (git.code !== 0 || !version) {
+      ok = false;
+      lines.push("FAIL  git not found on PATH");
+    } else if (Number(version[1]) < 2 || (Number(version[1]) === 2 && Number(version[2]) < 31)) {
+      ok = false;
+      lines.push(`FAIL  ${git.stdout.trim()} is too old for proxy mode (needs git 2.31+)`);
+    } else {
+      lines.push(`ok    ${git.stdout.trim()}`);
+    }
   } else {
-    ok = false;
-    lines.push(
-      "FAIL  git credential helper not configured — run `claw setup` " +
-        "(or `claw setup --local` in a worktree-isolated session)",
+    lines.push(`ok    mode: token — gh and git talk to github.com with GH_TOKEN`);
+    const globalHelper = await rt.runCommand("git", [
+      "config",
+      "--global",
+      "--get-all",
+      GITHUB_HELPER_KEY,
+    ]);
+    const localHelper = await rt.runCommand("git", [
+      "config",
+      "--local",
+      "--get-all",
+      GITHUB_HELPER_KEY,
+    ]);
+    const helperEntries = [
+      ...localHelper.stdout.split("\n").map((v) => v.trim()).filter(Boolean).map((value) => (
+        { scope: "local" as const, value }
+      )),
+      ...globalHelper.stdout.split("\n").map((v) => v.trim()).filter(Boolean).map((value) => (
+        { scope: "global" as const, value }
+      )),
+    ];
+    const matched = helperEntries.find(
+      (e) => isGhCredentialHelper(e.value) || isClawTokenHelper(e.value),
     );
+    if (matched) {
+      lines.push(`ok    git credential helper (${matched.scope}): ${matched.value}`);
+    } else if (helperEntries.length > 0) {
+      ok = false;
+      lines.push(
+        `FAIL  git credential helper is ${
+          JSON.stringify(helperEntries.map((e) => e.value))
+        }, expected a gh or \`claw token\`-based helper — run \`claw setup\` (or \`claw setup --local\`)`,
+      );
+    } else {
+      ok = false;
+      lines.push(
+        "FAIL  git credential helper not configured — run `claw setup` " +
+          "(or `claw setup --local` in a worktree-isolated session)",
+      );
+    }
   }
 
   const gh = await rt.runCommand("gh", ["--version"]);
@@ -980,7 +1108,7 @@ async function cmdDoctor(_args: string[], rt: Runtime): Promise<number> {
     lines.push("ok    gh is on PATH");
   } else {
     ok = false;
-    lines.push("FAIL  gh not found on PATH (required by the git credential helper)");
+    lines.push("FAIL  gh not found on PATH");
   }
 
   rt.stdout(lines.join("\n") + "\n");

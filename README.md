@@ -57,6 +57,12 @@ repositories while every agent shares the same GitHub identity.
   webhook. New comments land there the moment they're posted, so agents
   poll claw's local copy instead of polling GitHub directly — staying
   responsive while remaining a well-behaved GitHub API citizen.
+- Where an agent's network rewrites anything addressed to `github.com`
+  (Claude Code on the web and Claude Duet inject their own GitHub token and
+  filter repos by host name), claw also serves as a **GitHub proxy** on its
+  own host: the agent sends its claw JWT, claw swaps it for the same scoped
+  installation token and forwards the request. See
+  [Proxy mode](#proxy-mode-claude-code-on-the-web-and-claude-duet).
 
 ### The CLI
 
@@ -196,7 +202,76 @@ git push                              # now works unwrapped, in this repo only
 `gh` commands still need `claw exec -- gh ...` (or `GH_TOKEN=$(claw token) gh ...`) —
 this only rewires git's own credential lookup.
 
-### Watching for comments
+### Proxy mode: Claude Code on the web and Claude Duet
+
+In Claude's cloud sandboxes, every request to `github.com` and
+`api.github.com` goes through a network proxy that swaps in Claude's own
+GitHub token and drops repos the session wasn't given — so a `GH_TOKEN` from
+claw never reaches GitHub. Proxy mode sidesteps that by never talking to a
+GitHub host name at all: `gh` and `git` talk to the claw server instead, and
+claw forwards to GitHub as dtinth-claw[bot].
+
+Proxy mode turns on by itself when `CLAUDE_CODE_REMOTE=true` (set in those
+sandboxes). Force it with `CLAW_PROXY=1`, or turn it off with `CLAW_PROXY=0`.
+In proxy mode:
+
+```sh
+claw exec -- gh pr create …   # gh talks to the claw host, as GitHub Enterprise
+claw exec -- git push         # github.com remotes are rewritten to the claw host
+claw setup --local            # plain `git push` in this repo goes through claw too
+claw token                    # prints the grant JWT, which is what the proxy takes
+claw doctor                   # shows the mode and checks git is ≥ 2.31
+```
+
+`claw exec` sets, for the child process only:
+
+- `GH_HOST` = the claw host and `GH_ENTERPRISE_TOKEN` = the grant JWT. `gh`
+  treats any host other than `github.com` as GitHub Enterprise, so it calls
+  `https://<claw>/api/v3/…`, `/api/graphql` and `/api/uploads/…`.
+- `GH_REPO` = `<claw host>/owner/repo`, so `gh` doesn't try to match the
+  `github.com` origin against the claw host.
+- `GIT_CONFIG_COUNT`/`KEY_n`/`VALUE_n` (appended after whatever the sandbox
+  already set), rewriting `https://github.com/owner/repo(.git)` and
+  `git@github.com:owner/repo(.git)` to `https://<claw>/owner/repo.git`, plus a
+  credential helper that answers with the JWT.
+
+Nothing is minted on the agent side; the claw server mints and caches the
+installation token itself. `claw setup` (global) has nothing to do in proxy
+mode. `claw setup --local` writes the same rewrite into the repo's own git
+config, with a helper that calls `claw token`.
+
+The claw server has to be reachable from the sandbox: add its host to the
+environment's allowed hosts. It must be served over https at the root of its
+host (`BASE_URL` with no path), since that's where `gh` looks for an
+Enterprise API.
+
+#### What the server forwards
+
+| Route on the claw host | Forwarded to |
+| --- | --- |
+| `/api/v3/*` | `https://api.github.com/*` |
+| `/api/graphql` | `https://api.github.com/graphql` |
+| `/api/uploads/*` | `https://uploads.github.com/*` |
+| `GET /:owner/:repo(.git)/info/refs`, `POST …/git-upload-pack`, `POST …/git-receive-pack` | `https://github.com/…` (git smart HTTP) |
+
+The JWT is read from `Authorization: token|Bearer …` or from Basic auth
+(git's credential helper). Every request is checked against the grant before
+anything is minted:
+
+- REST and uploads: only `/repos/<granted repo>/…`, `/repositories/<its id>/…`
+  and a few harmless global `GET`s (`/`, `/meta`, `/rate_limit`, `/zen`,
+  `/octocat`, `/versions`, `/installation/repositories`). Anything else is a
+  403 with a `claw:` message.
+- git: only the granted repo.
+- GraphQL is forwarded as is. Node ids can't be checked by path, so the
+  installation token's own scope (one repo, the grant's permissions) is what
+  limits it.
+
+`Link` and `Location` headers, and `upload_url` in JSON bodies, are rewritten
+to point back at the claw host so pagination and release uploads keep
+working. Every write (any non-`GET` except git fetches) is logged with the
+JWT's `jti`, the repo and the status.
+
 
 `claw read <issue>` fetches claw's comment relay for one issue/PR once and
 prints each matching comment as a single JSON line, then exits. `claw
@@ -271,7 +346,8 @@ runs a Docker image works; pushing to `main` triggers a deploy in this setup.
 claw is **stateless** — no database, no volume. Your browser session lives in an
 encrypted cookie (3-day expiry, so you re-authenticate every few days), comment
 drafts are just prefilled links, and relayed comments live in Grist. Redeploy
-freely; the only thing lost is your login cookie's validity.
+freely; the only thing lost is your login cookie's validity. (The GitHub
+proxy's installation-token cache is in memory too; it just refills.)
 
 ## Development
 
@@ -295,9 +371,9 @@ deno task ci      # fmt --check + lint + check + test (what CI runs)
 | `src/session.ts` | Encrypted (JWE) stateless session cookie. |
 | `src/draft.ts` | Parse prefilled comment-draft links. |
 | `src/pkce.ts` | PKCE verifier/challenge helpers. |
-| `src/github/` | Repo parsing, app JWT, and the GitHub API client. |
+| `src/github/` | Repo parsing, app JWT, the GitHub API client, and the GitHub proxy (`proxy.ts`). |
 | `src/storage/` | CID calculation, S3-compatible storage, and the `/api/upload` orchestration. |
 | `src/web/` | The Hono app, routes and server-rendered views. |
 | `src/main.ts` | Wire everything together and serve. |
-| `agent/` | The standalone agent CLI (`claw token`/`exec`/`read`/`long-poll`/`upload`/`setup`/`doctor`); its own `deno.json`, no import from `src/`. |
+| `agent/` | The standalone agent CLI (`claw token`/`exec`/`read`/`long-poll`/`upload`/`setup`/`doctor`), including proxy mode (`agent/proxy_mode.ts`); its own `deno.json`, no import from `src/`. |
 | `skills/dtinth-claw/` | The `dtinth-claw` skill — installed by symlinking into `~/.claude/skills/`. |

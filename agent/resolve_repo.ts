@@ -10,6 +10,13 @@ export interface ResolveRepoParams {
   env: { CLAW_REPO?: string };
   /** Resolve `git remote get-url origin` for the current directory; `null` if unavailable. */
   getGitRemoteUrl: () => Promise<string | null>;
+  /**
+   * Hosts besides github.com whose `https://<host>/owner/repo` remotes also
+   * name a GitHub repo — the claw server's, whose GitHub proxy serves git at
+   * that path (and which `git remote get-url` reports once `insteadOf`
+   * rewrites the github.com URL to it).
+   */
+  remoteHosts?: readonly string[];
 }
 
 /** Thrown when no repository can be determined from any source. */
@@ -31,7 +38,7 @@ export async function resolveRepo(params: ResolveRepoParams): Promise<string> {
 
   const remote = await params.getGitRemoteUrl();
   if (remote) {
-    const parsed = parseGitRemoteUrl(remote);
+    const parsed = parseGitRemoteUrl(remote, params.remoteHosts ?? []);
     if (parsed) return formatRepo(parsed);
   }
 

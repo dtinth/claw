@@ -1366,3 +1366,111 @@ Deno.test("GET /:owner/:repo/issues/:number rejects an invalid owner/repo with 4
   );
   assertEquals(res.status, 400);
 });
+
+// --- GitHub proxy -------------------------------------------------------------
+
+function proxyApp() {
+  const upstream: { url: string; auth: string | null }[] = [];
+  const app = createApp({
+    config,
+    github: fakeGitHub({
+      mintRepoToken: (repo, permissions) =>
+        Promise.resolve({
+          token: "ghs_proxy",
+          expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+          repository: repo,
+          permissions,
+        }),
+    }),
+    githubProxy: {
+      fetch: ((input: string | URL | Request, init?: RequestInit) => {
+        upstream.push({
+          url: String(input),
+          auth: new Headers(init?.headers).get("authorization"),
+        });
+        return Promise.resolve(Response.json({ ok: true }));
+      }) as typeof fetch,
+      log: () => {},
+    },
+  });
+  return { app, upstream };
+}
+
+async function proxyJwt(repo = "dtinth/claw") {
+  return await createClawJwt(
+    { repo, permissions: { contents: "write" }, ttlSeconds: 3600 },
+    config.jwtSecret,
+  );
+}
+
+Deno.test("proxy routes: gh's REST, GraphQL and uploads paths reach the proxy", async () => {
+  const { app, upstream } = proxyApp();
+  const auth = { authorization: `token ${await proxyJwt()}` };
+  const rest = await app.request("/api/v3/repos/dtinth/claw/pulls?state=all", { headers: auth });
+  assertEquals(rest.status, 200);
+  const graphql = await app.request("/api/graphql", {
+    method: "POST",
+    headers: auth,
+    body: "{}",
+  });
+  assertEquals(graphql.status, 200);
+  const uploads = await app.request("/api/uploads/repos/dtinth/claw/releases/1/assets?name=a", {
+    method: "POST",
+    headers: auth,
+    body: "x",
+  });
+  assertEquals(uploads.status, 200);
+  assertEquals(upstream.map((u) => u.url), [
+    "https://api.github.com/repos/dtinth/claw/pulls?state=all",
+    "https://api.github.com/graphql",
+    "https://uploads.github.com/repos/dtinth/claw/releases/1/assets?name=a",
+  ]);
+  assertEquals(upstream[0]!.auth, "token ghs_proxy");
+});
+
+Deno.test("proxy routes: the API root (gh's /api/v3/) is forwarded", async () => {
+  const { app, upstream } = proxyApp();
+  const res = await app.request("/api/v3/", {
+    headers: { authorization: `token ${await proxyJwt()}` },
+  });
+  assertEquals(res.status, 200);
+  assertEquals(upstream[0]!.url, "https://api.github.com");
+});
+
+Deno.test("proxy routes: git smart HTTP paths reach the proxy", async () => {
+  const { app, upstream } = proxyApp();
+  const auth = { authorization: `Basic ${btoa(`x-claw-grant:${await proxyJwt()}`)}` };
+  const refs = await app.request("/dtinth/claw.git/info/refs?service=git-receive-pack", {
+    headers: auth,
+  });
+  assertEquals(refs.status, 200);
+  const pack = await app.request("/dtinth/claw/git-receive-pack", {
+    method: "POST",
+    headers: auth,
+    body: "PACK",
+  });
+  assertEquals(pack.status, 200);
+  assertEquals(upstream.map((u) => u.url), [
+    "https://github.com/dtinth/claw.git/info/refs?service=git-receive-pack",
+    "https://github.com/dtinth/claw.git/git-receive-pack",
+  ]);
+});
+
+Deno.test("proxy routes: a JWT for another repo can't reach this one", async () => {
+  const { app, upstream } = proxyApp();
+  const res = await app.request("/api/v3/repos/dtinth/claw", {
+    headers: { authorization: `token ${await proxyJwt("dtinth/other")}` },
+  });
+  assertEquals(res.status, 403);
+  assertEquals(upstream.length, 0);
+});
+
+Deno.test("proxy routes: the dashboard's own issue pages still need a session", async () => {
+  const { app, upstream } = proxyApp();
+  const res = await app.request("/dtinth/claw/issues/1", {
+    headers: { authorization: `token ${await proxyJwt()}` },
+  });
+  assertEquals(res.status, 302);
+  assertEquals(res.headers.get("location"), "/auth/login");
+  assertEquals(upstream.length, 0);
+});

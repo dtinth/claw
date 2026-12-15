@@ -57,12 +57,23 @@ const REMOTE_URL_PATTERNS = [
 
 /**
  * Parse a `git remote get-url origin`-style URL into a {@link Repo}, when it
- * points at github.com. Returns `null` (never throws) for anything else, so
+ * points at github.com (or, over https, at one of `extraHosts`). Returns
+ * `null` (never throws) for anything else, so
  * callers can fall through to another resolution strategy.
  */
-export function parseGitRemoteUrl(url: string): Repo | null {
+export function parseGitRemoteUrl(url: string, extraHosts: readonly string[] = []): Repo | null {
   const trimmed = url.trim();
-  for (const pattern of REMOTE_URL_PATTERNS) {
+  const patterns = [
+    ...REMOTE_URL_PATTERNS,
+    ...extraHosts.map((host) =>
+      new RegExp(
+        `^https:\\/\\/(?:[^@/]+@)?${
+          host.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+        }\\/([^/]+)\\/([^/]+?)(?:\\.git)?\\/?$`,
+      )
+    ),
+  ];
+  for (const pattern of patterns) {
     const match = pattern.exec(trimmed);
     if (match) {
       const [, owner, repo] = match;

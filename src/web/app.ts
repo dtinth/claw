@@ -42,6 +42,7 @@ import {
 } from "../permissions.ts";
 import { codeChallenge, generateCodeVerifier } from "../pkce.ts";
 import { escapeHtml, jsonForScript, layout } from "./html.ts";
+import { createGitHubProxy, type GitHubProxyDeps } from "../github/proxy.ts";
 
 const SESSION_COOKIE = "claw_session";
 const STATE_COOKIE = "claw_oauth_state";
@@ -56,6 +57,11 @@ export interface AppDeps {
   grist?: GristClient;
   /** Optional upload service enabling `/api/upload`. */
   uploads?: UploadService;
+  /** Overrides for the GitHub proxy's upstreams (tests point these at a fake). */
+  githubProxy?: Pick<
+    GitHubProxyDeps,
+    "fetch" | "apiBaseUrl" | "uploadsBaseUrl" | "gitBaseUrl" | "log" | "now"
+  >;
 }
 
 type Variables = { session: Session };
@@ -489,6 +495,37 @@ export function createApp(deps: AppDeps) {
       return c.json({ error: message }, 500);
     }
   });
+
+  // --- GitHub proxy: gh and git through claw, authenticated by a claw JWT --
+  //
+  // Posing as a GitHub Enterprise Server (REST under /api/v3, GraphQL at
+  // /api/graphql, git smart HTTP at /:owner/:repo.git/...), so `gh` and `git`
+  // can be pointed at claw's host — see github/proxy.ts. None of these paths
+  // collide with the dashboard's own routes.
+
+  const githubProxy = createGitHubProxy({
+    verifyGrant: (jwt) => verifyClawJwt(jwt, config.jwtSecret),
+    mintRepoToken: (repo, permissions) => github.mintRepoToken(repo, permissions),
+    publicBaseUrl: config.baseUrl,
+    ...deps.githubProxy,
+  });
+  const restPath = (c: Context, prefix: string) => {
+    const path = new URL(c.req.url).pathname.slice(prefix.length);
+    return path === "" ? "/" : path;
+  };
+
+  app.all("/api/v3", (c) => githubProxy.handle(c.req.raw, "rest", "/"));
+  app.all("/api/v3/*", (c) => githubProxy.handle(c.req.raw, "rest", restPath(c, "/api/v3")));
+  app.post("/api/graphql", (c) => githubProxy.handle(c.req.raw, "graphql", "/graphql"));
+  app.all(
+    "/api/uploads/*",
+    (c) => githubProxy.handle(c.req.raw, "uploads", restPath(c, "/api/uploads")),
+  );
+  const gitHandler = (c: Context) =>
+    githubProxy.handle(c.req.raw, "git", new URL(c.req.url).pathname);
+  app.get("/:owner/:repo/info/refs", gitHandler);
+  app.post("/:owner/:repo/git-upload-pack", gitHandler);
+  app.post("/:owner/:repo/git-receive-pack", gitHandler);
 
   // --- incoming GitHub webhook: relay comments into Grist -----------------
 
