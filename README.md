@@ -95,12 +95,23 @@ All configuration comes from environment variables:
 | `GRIST_API_URL` | — | Grist base API URL including the document id, e.g. `https://grist.example.com/api/docs/<docId>`. |
 | `GRIST_API_KEY` | — | Grist API key (sent as a bearer token). Required when `GRIST_API_URL` is set. |
 | `GRIST_TABLE_ID` | — | Grist table name. Default `Comments`. |
+| `EVENT_FORWARD_URL` | — | Address of a service that gets a copy of every GitHub event, e.g. `https://hub.example.com/events/github`. Needs `GITHUB_WEBHOOK_SECRET`. |
+| `EVENT_FORWARD_SECRET` | — | Signs each forwarded event. The service checks it like a GitHub webhook secret. Required when `EVENT_FORWARD_URL` is set. |
 | `UPLOAD_STORAGE_ENDPOINT` | — | S3-compatible endpoint URL, e.g. `https://s3.example.com`. Enables `/api/upload` together with the rest of the `UPLOAD_STORAGE_*` vars. |
 | `UPLOAD_STORAGE_BUCKET` | — | Bucket name. Required when `UPLOAD_STORAGE_ENDPOINT` is set. |
 | `UPLOAD_STORAGE_ACCESS_KEY_ID` | — | Access key id. Required when `UPLOAD_STORAGE_ENDPOINT` is set. |
 | `UPLOAD_STORAGE_SECRET_ACCESS_KEY` | — | Secret access key. Required when `UPLOAD_STORAGE_ENDPOINT` is set. |
 | `UPLOAD_STORAGE_REGION` | — | Region, e.g. `us-east-1`. Required when `UPLOAD_STORAGE_ENDPOINT` is set. |
 | `UPLOAD_STORAGE_PUBLIC_URL` | — | Public base URL uploaded files are readable at, e.g. `https://im.example.com`. Required when `UPLOAD_STORAGE_ENDPOINT` is set. |
+
+### Forwarding GitHub events
+
+A GitHub App sends its webhooks to one address, and that is claw. With `EVENT_FORWARD_URL` set, claw hands every event it receives on to one other service.
+
+- **It looks like it came from GitHub:** the same body and `X-GitHub-*` headers, with an `X-Hub-Signature-256` made from `EVENT_FORWARD_SECRET`.
+- **It survives a deploy of the other service:** claw tries again for about two minutes, and gives up at once only on a 400, 401 or 413.
+- **It can arrive twice or out of order,** so the other service has to cope with both.
+- **Waiting events are in memory.** A restart of claw loses them.
 
 ## Running locally
 

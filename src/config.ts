@@ -37,6 +37,16 @@ export interface Config {
   grist: GristConfig | undefined;
   /** Optional storage connection for `/api/upload`; undefined disables it. */
   uploadStorage: UploadStorageConfig | undefined;
+  /** Optional service that gets a copy of every GitHub event; undefined disables it. */
+  eventForward: EventForwardConfig | undefined;
+}
+
+/** Where to forward GitHub events, see `event_forwarder.ts`. */
+export interface EventForwardConfig {
+  /** Full address (`EVENT_FORWARD_URL`), e.g. `https://hub.example.com/events/github`. */
+  url: string;
+  /** Shared secret that signs each forwarded event (`EVENT_FORWARD_SECRET`). */
+  secret: string;
 }
 
 /** Grist connection details for the comment-relay feature. */
@@ -216,6 +226,30 @@ export function loadConfig(env: Env): Config {
     }
   }
 
+  // Event forwarding is optional; its address and secret come together.
+  let eventForward: EventForwardConfig | undefined;
+  const rawForwardUrl = env.EVENT_FORWARD_URL?.trim();
+  const forwardSecret = env.EVENT_FORWARD_SECRET?.trim();
+  if (rawForwardUrl || forwardSecret) {
+    let url = "";
+    if (!rawForwardUrl) {
+      problems.push("EVENT_FORWARD_URL is required when EVENT_FORWARD_SECRET is set");
+    } else {
+      try {
+        url = new URL(rawForwardUrl).toString();
+      } catch {
+        problems.push(`EVENT_FORWARD_URL must be a valid URL (got "${rawForwardUrl}")`);
+      }
+    }
+    if (!forwardSecret) {
+      problems.push("EVENT_FORWARD_SECRET is required when EVENT_FORWARD_URL is set");
+    }
+    if (!webhookSecret) {
+      problems.push("GITHUB_WEBHOOK_SECRET is required when EVENT_FORWARD_URL is set");
+    }
+    if (url && forwardSecret) eventForward = { url, secret: forwardSecret };
+  }
+
   if (problems.length > 0) {
     throw new ConfigError(`invalid configuration:\n- ${problems.join("\n- ")}`);
   }
@@ -233,5 +267,6 @@ export function loadConfig(env: Env): Config {
     webhookSecret,
     grist,
     uploadStorage,
+    eventForward,
   };
 }

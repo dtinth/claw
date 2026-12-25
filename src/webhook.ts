@@ -21,6 +21,11 @@ export interface CommentRecord {
   Time: number;
 }
 
+/** The `X-Hub-Signature-256` header value for a body, as GitHub makes it. */
+export function signWebhookBody(secret: string, body: string | Uint8Array): string {
+  return "sha256=" + createHmac("sha256", secret).update(body).digest("hex");
+}
+
 /**
  * Verify a GitHub webhook `X-Hub-Signature-256` header against the shared
  * secret using a constant-time comparison.
@@ -31,9 +36,8 @@ export function verifyWebhookSignature(
   signatureHeader: string | null,
 ): boolean {
   if (!signatureHeader || !signatureHeader.startsWith("sha256=")) return false;
-  const expected = "sha256=" + createHmac("sha256", secret).update(body).digest("hex");
   const received = Buffer.from(signatureHeader);
-  const computed = Buffer.from(expected);
+  const computed = Buffer.from(signWebhookBody(secret, body));
   // timingSafeEqual requires equal lengths; a length mismatch is already a fail.
   if (received.length !== computed.length) return false;
   return timingSafeEqual(received, computed);
