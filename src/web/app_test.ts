@@ -7,6 +7,7 @@ import type { Config } from "../config.ts";
 import type { GitHubClient } from "../github/client.ts";
 import { GitHubApiError } from "../github/client.ts";
 import type { Comment, CommentQuery, GristClient } from "../grist/client.ts";
+import type { EventForwarder, ForwardedEvent } from "../event_forwarder.ts";
 import type { CommentRecord } from "../webhook.ts";
 import { InvalidFilenameError, type UploadResult, type UploadService } from "../storage/upload.ts";
 
@@ -23,6 +24,7 @@ const config: Config = {
   webhookSecret: undefined,
   grist: undefined,
   uploadStorage: undefined,
+  eventForward: undefined,
 };
 
 /** A GitHub client fake; override individual methods per test. */
@@ -46,6 +48,7 @@ interface AppExtras {
   config?: Config;
   grist?: GristClient;
   uploads?: UploadService;
+  forwarder?: EventForwarder;
 }
 
 function makeApp(github: GitHubClient, extras: AppExtras = {}) {
@@ -54,6 +57,7 @@ function makeApp(github: GitHubClient, extras: AppExtras = {}) {
     github,
     ...(extras.grist ? { grist: extras.grist } : {}),
     ...(extras.uploads ? { uploads: extras.uploads } : {}),
+    ...(extras.forwarder ? { forwarder: extras.forwarder } : {}),
   });
 }
 
@@ -1108,6 +1112,60 @@ Deno.test("POST /webhook ignores non-comment events with 204", async () => {
 Deno.test("POST /webhook returns 503 when the relay is not configured", async () => {
   const res = await makeApp(fakeGitHub()).request("/webhook", { method: "POST", body: "{}" });
   assertEquals(res.status, 503);
+});
+
+/** A forwarder that only writes down what it was given. */
+function fakeForwarder(): EventForwarder & { events: ForwardedEvent[] } {
+  const events: ForwardedEvent[] = [];
+  return { events, forward: (event) => events.push(event) };
+}
+
+function postWebhook(
+  app: ReturnType<typeof makeApp>,
+  name: string,
+  body: string,
+  signature?: string,
+) {
+  return app.request("/webhook", {
+    method: "POST",
+    headers: {
+      "x-github-event": name,
+      "x-github-delivery": "d-1",
+      "x-hub-signature-256": signature ?? signBody(body),
+    },
+    body,
+  });
+}
+
+Deno.test("POST /webhook forwards every event, also the kinds claw itself ignores", async () => {
+  const forwarder = fakeForwarder();
+  const app = makeApp(fakeGitHub(), { config: webhookConfig, grist: fakeGrist(), forwarder });
+  const comment = JSON.stringify(ISSUE_COMMENT_PAYLOAD);
+  const closed = JSON.stringify({ action: "closed" });
+  assertEquals((await postWebhook(app, "issue_comment", comment)).status, 202);
+  assertEquals((await postWebhook(app, "issues", closed)).status, 204);
+  assertEquals(forwarder.events, [
+    { name: "issue_comment", delivery: "d-1", body: comment },
+    { name: "issues", delivery: "d-1", body: closed },
+  ]);
+});
+
+Deno.test("POST /webhook forwards nothing that GitHub didn't sign", async () => {
+  const forwarder = fakeForwarder();
+  const app = makeApp(fakeGitHub(), { config: webhookConfig, grist: fakeGrist(), forwarder });
+  assertEquals((await postWebhook(app, "issue_comment", "{}", "sha256=deadbeef")).status, 401);
+  assertEquals(forwarder.events, []);
+});
+
+Deno.test("POST /webhook forwards even when Grist is down or not set up", async () => {
+  const body = JSON.stringify(ISSUE_COMMENT_PAYLOAD);
+  const forwarder = fakeForwarder();
+  const grist = fakeGrist({ upsertComment: () => Promise.reject(new Error("grist is down")) });
+  const broken = makeApp(fakeGitHub(), { config: webhookConfig, grist, forwarder });
+  assertEquals((await postWebhook(broken, "issue_comment", body)).status, 500);
+  const without = makeApp(fakeGitHub(), { config: webhookConfig, forwarder });
+  assertEquals((await postWebhook(without, "issue_comment", body)).status, 204);
+  assertEquals(forwarder.events.length, 2);
 });
 
 Deno.test("GET /api/comments returns comments filtered by JWT repo, issue and authors", async () => {
