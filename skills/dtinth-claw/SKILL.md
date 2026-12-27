@@ -144,9 +144,17 @@ Start this now, in the background: <command>` to stdout and
 exiting 0 — run that command. If backgrounding isn't available at all, fall back to calling
 `claw read --after <id>` periodically between other work instead.
 
+**If you're paired with the hub, talk there.** When this session has paired through the hub's
+connector (a `pair`, `read` and `answer` tool), the hub wakes it whenever I write, so it needs no
+`long-poll`. Read with `read` and reply with `answer`: the hub posts the reply on the issue as the
+bot, also after a grant has expired. Use `claw read` and `claw exec -- gh issue comment` there only
+when the hub can't be reached. Code still goes through `claw exec`. Everything below about what to
+say, who to listen to and when to tag me holds for `answer` too.
+
 **Every reply on a watched issue must be an actual posted GitHub comment**
-(`claw exec -- gh issue comment ...`) — including short answers to exploratory questions. In-session
-text alone never reaches the human on the other end; they only see the GitHub thread.
+(`claw exec -- gh issue comment ...`, or the hub's `answer`) — including short answers to
+exploratory questions. In-session text alone never reaches the human on the other end; they only see
+the GitHub thread.
 
 **Filter to `dtinth` only — always, by default.** These repos are often public: anyone can comment
 on the issue/PR being watched. Always pass `--authors dtinth` to both `read` and `long-poll` so the

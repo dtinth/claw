@@ -69,6 +69,16 @@ export interface GitHubClient {
   ): Promise<
     { htmlUrl: string; commentId: number; userId: number; userLogin: string; createdAt: string }
   >;
+  /**
+   * Comments on an issue or pull request that this app's bot wrote at `since` or later, at most the
+   * first 100.
+   */
+  listOwnComments(
+    accessToken: string,
+    repo: string,
+    issueNumber: number,
+    since: Date,
+  ): Promise<OwnComment[]>;
   postDiscussionComment(
     accessToken: string,
     repo: string,
@@ -76,6 +86,15 @@ export interface GitHubClient {
     body: string,
     replyToId?: string,
   ): Promise<{ url: string }>;
+}
+
+/** A comment by this app's own bot. */
+export interface OwnComment {
+  htmlUrl: string;
+  commentId: number;
+  userLogin: string;
+  createdAt: string;
+  body: string;
 }
 
 /** Thrown when a GitHub API call fails. */
@@ -295,6 +314,44 @@ export function createGitHubClient(deps: GitHubClientDeps): GitHubClient {
         userLogin: comment.user.login,
         createdAt: comment.created_at,
       };
+    },
+
+    async listOwnComments(accessToken, repo, issueNumber, since) {
+      const { owner, repo: name } = parseRepo(repo);
+      const query = new URLSearchParams({ since: since.toISOString(), per_page: "100" });
+      const response = await fetchFn(
+        `${api}/repos/${owner}/${name}/issues/${issueNumber}/comments?${query}`,
+        { headers: userHeaders(accessToken) },
+      );
+      if (!response.ok) {
+        throw new GitHubApiError(
+          response.status,
+          `could not list comments: ${await readError(response)}`,
+        );
+      }
+      const comments = await response.json() as {
+        html_url: string;
+        id: number;
+        body?: string;
+        created_at: string;
+        user: { login: string; type: string } | null;
+        performed_via_github_app?: { id: number } | null;
+      }[];
+      // `since` goes by the last change, so an old comment that was edited comes along too. And a
+      // person can comment through the app, which isn't the bot.
+      return comments
+        .filter((comment) =>
+          comment.user?.type === "Bot" &&
+          String(comment.performed_via_github_app?.id) === deps.appId &&
+          Date.parse(comment.created_at) >= since.getTime()
+        )
+        .map((comment) => ({
+          htmlUrl: comment.html_url,
+          commentId: comment.id,
+          userLogin: comment.user?.login ?? "",
+          createdAt: comment.created_at,
+          body: comment.body ?? "",
+        }));
     },
 
     async postDiscussionComment(accessToken, repo, discussionNumber, body, replyToId) {

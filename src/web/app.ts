@@ -44,6 +44,7 @@ import {
 import { codeChallenge, generateCodeVerifier } from "../pkce.ts";
 import { escapeHtml, jsonForScript, layout } from "./html.ts";
 import { createGitHubProxy, type GitHubProxyDeps } from "../github/proxy.ts";
+import { commentPassRoutes } from "./comment_passes.ts";
 
 const SESSION_COOKIE = "claw_session";
 const STATE_COOKIE = "claw_oauth_state";
@@ -572,6 +573,10 @@ export function createApp(deps: AppDeps) {
     }
     return c.json({ ok: true, comment_id: record.Comment_ID }, 202);
   });
+
+  // --- the hub's API: comment as the bot on one issue, see passes.ts ------
+
+  app.route("/", commentPassRoutes({ config, github }));
 
   // --- agent API: poll relayed comments for the JWT's repo ----------------
 

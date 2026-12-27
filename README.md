@@ -97,6 +97,7 @@ All configuration comes from environment variables:
 | `GRIST_TABLE_ID` | — | Grist table name. Default `Comments`. |
 | `EVENT_FORWARD_URL` | — | Address of a service that gets a copy of every GitHub event, e.g. `https://hub.example.com/events/github`. Needs `GITHUB_WEBHOOK_SECRET`. |
 | `EVENT_FORWARD_SECRET` | — | Signs each forwarded event. The service checks it like a GitHub webhook secret. Required when `EVENT_FORWARD_URL` is set. |
+| `PASS_SECRET` | — | Signs [comment passes](#comment-passes), at least 32 characters and different from the other secrets. Needs the `EVENT_FORWARD_*` pair. Changing it cancels every pass, and grants keep working. |
 | `UPLOAD_STORAGE_ENDPOINT` | — | S3-compatible endpoint URL, e.g. `https://s3.example.com`. Enables `/api/upload` together with the rest of the `UPLOAD_STORAGE_*` vars. |
 | `UPLOAD_STORAGE_BUCKET` | — | Bucket name. Required when `UPLOAD_STORAGE_ENDPOINT` is set. |
 | `UPLOAD_STORAGE_ACCESS_KEY_ID` | — | Access key id. Required when `UPLOAD_STORAGE_ENDPOINT` is set. |
@@ -112,6 +113,21 @@ A GitHub App sends its webhooks to one address, and that is claw. With `EVENT_FO
 - **It survives a deploy of the other service:** claw tries again for about two minutes, and gives up at once only on a 400, 401 or 413.
 - **It can arrive twice or out of order,** so the other service has to cope with both.
 - **Waiting events are in memory.** A restart of claw loses them.
+
+### Comment passes
+
+An agent's grant ends after 14 days at most, and it covers a whole repository. A conversation with an agent should outlast that. So the service that gets the events can hold a **pass** for one issue or pull request, which allows comments there, as the bot, and nothing else.
+
+- **It has no expiry,** and claw keeps no list. Change `PASS_SECRET` to cancel them all.
+- **Only I can have one made.** The service sends my GitHub sign-in along, and claw asks GitHub whose it is.
+- **A pass isn't enough.** Every request is also signed with `EVENT_FORWARD_SECRET`: `X-Hub-Signature-256` holds the HMAC of the path, a line break and the body.
+
+| Route | Body | Answer |
+| --- | --- | --- |
+| `POST /api/passes`, with my GitHub token as the bearer | `{repo, issue}` | `{pass}` |
+| `POST /api/passes/comments` | `{pass, body, since?}` | `{id, url, author, created_at}` |
+
+A 4xx answer means that nothing was posted. After a 5xx or no answer, the comment may be there. Then send it again with `since`, the time of the first try. claw looks for the same text by the bot since then, and answers with that comment if it finds one.
 
 ## Running locally
 

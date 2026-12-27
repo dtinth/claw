@@ -25,6 +25,7 @@ const config: Config = {
   grist: undefined,
   uploadStorage: undefined,
   eventForward: undefined,
+  commentPasses: undefined,
 };
 
 /** A GitHub client fake; override individual methods per test. */
@@ -39,6 +40,7 @@ function fakeGitHub(overrides: Partial<GitHubClient> = {}): GitHubClient {
     refreshUserToken: notUsed("refreshUserToken"),
     getAuthenticatedUser: notUsed("getAuthenticatedUser"),
     postIssueComment: notUsed("postIssueComment"),
+    listOwnComments: notUsed("listOwnComments"),
     postDiscussionComment: notUsed("postDiscussionComment"),
     ...overrides,
   };

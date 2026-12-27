@@ -185,6 +185,33 @@ Deno.test("loadConfig wants the whole event forwarding group, and never prints t
   assertEquals(other.message.includes("shared-value"), false);
 });
 
+const FORWARDING = {
+  GITHUB_WEBHOOK_SECRET: "from-github",
+  EVENT_FORWARD_URL: "https://hub.example.com/events/github",
+  EVENT_FORWARD_SECRET: "shared",
+};
+
+Deno.test("loadConfig leaves comment passes off unless PASS_SECRET is set", () => {
+  assertEquals(loadConfig(fullEnv(FORWARDING)).commentPasses, undefined);
+  const passSecret = "p".repeat(32);
+  assertEquals(loadConfig(fullEnv({ ...FORWARDING, PASS_SECRET: passSecret })).commentPasses, {
+    passSecret,
+    requestSecret: "shared",
+  });
+});
+
+Deno.test("loadConfig wants a PASS_SECRET that is long, of its own, and usable", () => {
+  const problem = (env: Record<string, string>) =>
+    (assertThrows(() => loadConfig(fullEnv(env)), ConfigError) as ConfigError).message;
+  assertStringIncludes(problem({ ...FORWARDING, PASS_SECRET: "short" }), "32 characters");
+  const shared = "s".repeat(32);
+  assertStringIncludes(
+    problem({ ...FORWARDING, EVENT_FORWARD_SECRET: shared, PASS_SECRET: shared }),
+    "must differ",
+  );
+  assertStringIncludes(problem({ PASS_SECRET: "p".repeat(32) }), "EVENT_FORWARD_SECRET");
+});
+
 Deno.test("normalizePrivateKey converts escaped newlines to real ones", () => {
   const escaped = "-----BEGIN KEY-----\\nabc\\n-----END KEY-----";
   const result = normalizePrivateKey(escaped);
