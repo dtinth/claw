@@ -28,6 +28,7 @@ import {
   sidebarHtml,
 } from "./sidebar.ts";
 import { InvalidFilenameError, type UploadService } from "../storage/upload.ts";
+import type { EventForwarder } from "../event_forwarder.ts";
 import { parseUsageReport, renderUsageHtml, usageSectionHtml } from "./usage.ts";
 import { parseIssueCommentEvent, verifyWebhookSignature } from "../webhook.ts";
 import { type ClawGrant, ClawJwtError, createClawJwt, verifyClawJwt } from "../jwt.ts";
@@ -57,6 +58,8 @@ export interface AppDeps {
   grist?: GristClient;
   /** Optional upload service enabling `/api/upload`. */
   uploads?: UploadService;
+  /** Optional forwarder that hands every GitHub event on to another service. */
+  forwarder?: EventForwarder;
   /** Overrides for the GitHub proxy's upstreams (tests point these at a fake). */
   githubProxy?: Pick<
     GitHubProxyDeps,
@@ -73,7 +76,7 @@ function randomToken(): string {
 }
 
 export function createApp(deps: AppDeps) {
-  const { config, github, grist, uploads } = deps;
+  const { config, github, grist, uploads, forwarder } = deps;
   // The sidebar's own data is loaded async by its script, so this is just a
   // static skeleton — safe to build once and hand to every session-gated
   // layout() call, never to a logged-out one.
@@ -530,7 +533,7 @@ export function createApp(deps: AppDeps) {
   // --- incoming GitHub webhook: relay comments into Grist -----------------
 
   app.post("/webhook", async (c) => {
-    if (!config.webhookSecret || !grist) {
+    if (!config.webhookSecret || (!grist && !forwarder)) {
       return c.json({ error: "webhook relay is not configured" }, 503);
     }
     const raw = await c.req.text();
@@ -549,8 +552,15 @@ export function createApp(deps: AppDeps) {
     } catch {
       return c.json({ error: "invalid JSON body" }, 400);
     }
-    const record = parseIssueCommentEvent(c.req.header("x-github-event") ?? "", payload);
-    if (!record) return c.body(null, 204); // not a comment we relay
+    const eventName = c.req.header("x-github-event") ?? "";
+    // Before Grist, so that a problem there doesn't hold the event back.
+    forwarder?.forward({
+      name: eventName,
+      delivery: c.req.header("x-github-delivery") ?? "",
+      body: raw,
+    });
+    const record = grist ? parseIssueCommentEvent(eventName, payload) : null;
+    if (!grist || !record) return c.body(null, 204); // not a comment we relay
 
     try {
       await grist.upsertComment(record);

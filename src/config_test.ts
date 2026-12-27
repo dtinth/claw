@@ -157,6 +157,34 @@ Deno.test("loadConfig rejects a malformed UPLOAD_STORAGE_PUBLIC_URL", () => {
   );
 });
 
+Deno.test("loadConfig leaves event forwarding off unless it is set up", () => {
+  assertEquals(loadConfig(fullEnv()).eventForward, undefined);
+});
+
+Deno.test("loadConfig reads the event forwarding group", () => {
+  const { eventForward } = loadConfig(fullEnv({
+    GITHUB_WEBHOOK_SECRET: "from-github",
+    EVENT_FORWARD_URL: "https://hub.example.com/events/github",
+    EVENT_FORWARD_SECRET: "shared",
+  }));
+  assertEquals(eventForward, { url: "https://hub.example.com/events/github", secret: "shared" });
+});
+
+Deno.test("loadConfig wants the whole event forwarding group, and never prints the secret", () => {
+  const half = assertThrows(
+    () => loadConfig(fullEnv({ EVENT_FORWARD_URL: "https://hub.example.com/events/github" })),
+    ConfigError,
+  ) as ConfigError;
+  assertStringIncludes(half.message, "EVENT_FORWARD_SECRET");
+  assertStringIncludes(half.message, "GITHUB_WEBHOOK_SECRET");
+  const other = assertThrows(
+    () => loadConfig(fullEnv({ EVENT_FORWARD_SECRET: "shared-value" })),
+    ConfigError,
+  ) as ConfigError;
+  assertStringIncludes(other.message, "EVENT_FORWARD_URL");
+  assertEquals(other.message.includes("shared-value"), false);
+});
+
 Deno.test("normalizePrivateKey converts escaped newlines to real ones", () => {
   const escaped = "-----BEGIN KEY-----\\nabc\\n-----END KEY-----";
   const result = normalizePrivateKey(escaped);

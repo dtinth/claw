@@ -5,6 +5,7 @@
  * GitHub client and the Hono app, and starts listening.
  */
 import { loadConfig } from "./config.ts";
+import { createEventForwarder } from "./event_forwarder.ts";
 import { createGitHubClient } from "./github/client.ts";
 import { createGristClient } from "./grist/client.ts";
 import { createStorageClient } from "./storage/client.ts";
@@ -32,11 +33,13 @@ export function main(): void {
       publicUrl: config.uploadStorage.publicUrl,
     })
     : undefined;
+  const forwarder = config.eventForward ? createEventForwarder(config.eventForward) : undefined;
   const app = createApp({
     config,
     github,
     ...(grist ? { grist } : {}),
     ...(uploads ? { uploads } : {}),
+    ...(forwarder ? { forwarder } : {}),
   });
 
   Deno.serve({ port: config.port, hostname: "0.0.0.0" }, app.fetch);
@@ -44,7 +47,7 @@ export function main(): void {
     `claw listening on :${config.port} (base URL ${config.baseUrl}, user @${config.allowedLogin}` +
       `, comment relay ${grist ? "enabled" : "disabled"}, file upload ${
         uploads ? "enabled" : "disabled"
-      })`,
+      }, event forwarding ${forwarder ? "enabled" : "disabled"})`,
   );
 }
 
