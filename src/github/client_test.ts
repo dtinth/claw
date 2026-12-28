@@ -204,6 +204,37 @@ Deno.test("getAuthenticatedUser returns the login", async () => {
   assertEquals(calls[0]!.headers.get("authorization"), "Bearer ghu_usertoken");
 });
 
+Deno.test("listOwnComments keeps only what this app's bot wrote since then", async () => {
+  const comment = (id: number, at: string, type: string, appId: number | null) => ({
+    id,
+    html_url: `https://github.com/dtinth/claw/issues/7#issuecomment-${id}`,
+    body: `comment ${id}`,
+    created_at: at,
+    user: { login: type === "Bot" ? "dtinth-claw[bot]" : "dtinth", type },
+    performed_via_github_app: appId === null ? null : { id: appId },
+  });
+  const { fn, calls } = fakeFetch({
+    "GET /repos/dtinth/claw/issues/7/comments": () =>
+      json([
+        comment(1, "2026-12-26T00:00:00Z", "Bot", 123456), // edited since, but older
+        comment(2, "2026-12-27T10:00:00Z", "Bot", 123456),
+        comment(3, "2026-12-27T10:00:00Z", "User", 123456), // a person, through the app
+        comment(4, "2026-12-27T10:00:00Z", "Bot", 99), // another app's bot
+        comment(5, "2026-12-27T10:00:00Z", "User", null),
+      ]),
+  });
+  const since = new Date("2026-12-27T09:59:00Z");
+  const found = await makeClient(fn).listOwnComments("ghs_x", "dtinth/claw", 7, since);
+  assertEquals(found, [{
+    commentId: 2,
+    htmlUrl: "https://github.com/dtinth/claw/issues/7#issuecomment-2",
+    userLogin: "dtinth-claw[bot]",
+    createdAt: "2026-12-27T10:00:00Z",
+    body: "comment 2",
+  }]);
+  assertEquals(new URL(calls[0]!.url).searchParams.get("since"), "2026-12-27T09:59:00.000Z");
+});
+
 Deno.test("postIssueComment posts as the user and returns the html url", async () => {
   const { fn, calls } = fakeFetch({
     "POST /repos/dtinth/claw/issues/7/comments": () =>
