@@ -39,16 +39,8 @@ export interface Config {
   uploadStorage: UploadStorageConfig | undefined;
   /** Optional service that gets a copy of every GitHub event; undefined disables it. */
   eventForward: EventForwardConfig | undefined;
-  /** Optional comment passes for that same service, see `passes.ts`; undefined disables them. */
-  commentPasses: CommentPassConfig | undefined;
-}
-
-/** Secrets behind the comment passes, see `passes.ts`. */
-export interface CommentPassConfig {
-  /** Signs the passes (`PASS_SECRET`). Changing it cancels every pass. */
-  passSecret: string;
-  /** Signs the requests that use them. It is `EVENT_FORWARD_SECRET`, which both sides have. */
-  requestSecret: string;
+  /** Where the list of grants and passes is (`DATA_DIR`), see `access.ts`. */
+  dataDir: string;
 }
 
 /** Where to forward GitHub events, see `event_forwarder.ts`. */
@@ -260,19 +252,7 @@ export function loadConfig(env: Env): Config {
     if (url && forwardSecret) eventForward = { url, secret: forwardSecret };
   }
 
-  // Passes are optional, and only the service that gets the events can use them.
-  let commentPasses: CommentPassConfig | undefined;
-  const passSecret = env.PASS_SECRET?.trim();
-  if (passSecret) {
-    if (passSecret.length < 32) {
-      problems.push("PASS_SECRET needs at least 32 characters (try: openssl rand -hex 32)");
-    }
-    if (passSecret === jwtSecret || passSecret === forwardSecret) {
-      problems.push("PASS_SECRET must differ from the other secrets");
-    }
-    if (!forwardSecret) problems.push("EVENT_FORWARD_SECRET is required when PASS_SECRET is set");
-    else commentPasses = { passSecret, requestSecret: forwardSecret };
-  }
+  const dataDir = env.DATA_DIR?.trim() || "data";
 
   if (problems.length > 0) {
     throw new ConfigError(`invalid configuration:\n- ${problems.join("\n- ")}`);
@@ -292,6 +272,6 @@ export function loadConfig(env: Env): Config {
     grist,
     uploadStorage,
     eventForward,
-    commentPasses,
+    dataDir,
   };
 }

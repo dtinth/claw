@@ -1,6 +1,7 @@
 /**
- * The two routes that let the hub post what an agent answered, as the bot. See `../passes.ts` for
- * what a pass is and why there are two secrets.
+ * The two routes that let the hub post what an agent answered, as the bot. An agent's grant ends,
+ * and it covers a whole repository. A pass allows comments on one issue, has no expiry, and is in
+ * the list of `../access.ts`, so it can be cancelled.
  *
  *  - `POST /api/passes` makes a pass for one issue, after GitHub says that the token sent along
  *    belongs to the person who owns this claw.
@@ -12,7 +13,8 @@
 import { Hono } from "hono";
 import type { Config } from "../config.ts";
 import { GitHubApiError, type GitHubClient } from "../github/client.ts";
-import { createPass, PassError, verifyHubRequest, verifyPass } from "../passes.ts";
+import { type AccessList, PassBlockedError, PassError, type PassPlace } from "../access.ts";
+import { verifyHubRequest } from "../hub_request.ts";
 
 /** A pass is about comments, so this is all that its token may do. It covers pull requests too. */
 const COMMENT_PERMISSIONS = { issues: "write" } as const;
@@ -29,21 +31,25 @@ interface Answer {
 
 const refuse = (status: Answer["status"], error: string): Answer => ({ status, body: { error } });
 
-export function commentPassRoutes(deps: { config: Config; github: GitHubClient }): Hono {
-  const { config, github } = deps;
+export function commentPassRoutes(deps: {
+  config: Config;
+  github: GitHubClient;
+  access: AccessList;
+}): Hono {
+  const { config, github, access } = deps;
   const app = new Hono();
 
   /** Reads a request that the hub signed, or says why not. */
   function open(path: string, raw: string, signature: string | undefined) {
-    const passes = config.commentPasses;
-    if (!passes) return { refusal: refuse(503, "comment passes are not configured") };
-    if (!verifyHubRequest(passes.requestSecret, path, raw, signature)) {
+    const secret = config.eventForward?.secret;
+    if (!secret) return { refusal: refuse(503, "comment passes are not configured") };
+    if (!verifyHubRequest(secret, path, raw, signature)) {
       return { refusal: refuse(401, "invalid signature") };
     }
     try {
       const body: unknown = JSON.parse(raw);
       if (body !== null && typeof body === "object") {
-        return { passes, body: body as Record<string, unknown> };
+        return { body: body as Record<string, unknown> };
       }
     } catch {
       // Reported below.
@@ -63,7 +69,7 @@ export function commentPassRoutes(deps: { config: Config; github: GitHubClient }
   }
 
   async function makePass(raw: string, signature?: string, bearer?: string): Promise<Answer> {
-    const { refusal, passes, body } = open("/api/passes", raw, signature);
+    const { refusal, body } = open("/api/passes", raw, signature);
     if (refusal) return refusal;
     const token = bearer?.match(/^Bearer (.+)$/)?.[1];
     if (!token) return refuse(401, "missing bearer token");
@@ -75,19 +81,22 @@ export function commentPassRoutes(deps: { config: Config; github: GitHubClient }
       if (login.toLowerCase() !== config.allowedLogin.toLowerCase()) {
         return refuse(403, "only the owner of this claw can make a pass");
       }
-      const pass = await createPass({ repo: body.repo, issue: body.issue }, passes.passSecret);
+      const place = { repo: body.repo, issue: body.issue };
+      access.checkPlace(place);
       // A pass for a repository without the app would only fail later, when an agent answers.
       await github.mintRepoToken(body.repo, COMMENT_PERMISSIONS);
+      const pass = access.makePass(place);
       console.log(`claw comment pass: made for ${body.repo}#${body.issue}`);
       return { status: 201, body: { pass } };
     } catch (error) {
+      if (error instanceof PassBlockedError) return refuse(403, error.message);
       if (error instanceof PassError) return refuse(400, error.message);
       return explain(error);
     }
   }
 
   async function postComment(raw: string, signature?: string): Promise<Answer> {
-    const { refusal, passes, body } = open("/api/passes/comments", raw, signature);
+    const { refusal, body } = open("/api/passes/comments", raw, signature);
     if (refusal) return refusal;
     const { pass, body: text, since } = body;
     if (typeof pass !== "string" || typeof text !== "string" || text.trim() === "") {
@@ -97,19 +106,26 @@ export function commentPassRoutes(deps: { config: Config; github: GitHubClient }
     if (firstTry && Number.isNaN(firstTry.getTime())) {
       return refuse(400, "since must be the time of the first try");
     }
+    let place: PassPlace | null = null;
     try {
-      const { repo, issue, jti } = await verifyPass(pass, passes.passSecret);
+      place = access.checkPass(pass);
+      const { repo, issue } = place;
       const { token } = await github.mintRepoToken(repo, COMMENT_PERMISSIONS);
       if (firstTry) {
         const from = new Date(firstTry.getTime() - CLOCK_SLACK_MS);
         const there = (await github.listOwnComments(token, repo, issue, from))
           .find((comment) => plain(comment.body) === plain(text));
-        if (there) return { status: 200, body: toBody(there) };
+        if (there) {
+          access.commentPosted(place, there.htmlUrl);
+          return { status: 200, body: toBody(there) };
+        }
       }
       const comment = await github.postIssueComment(token, repo, issue, text);
-      console.log(`claw comment pass: ${jti} posted ${comment.commentId} on ${repo}#${issue}`);
+      console.log(`claw comment pass: posted ${comment.commentId} on ${repo}#${issue}`);
+      access.commentPosted(place, comment.htmlUrl);
       return { status: 201, body: toBody(comment) };
     } catch (error) {
+      if (place) access.commentRefused(place, error);
       return explain(error);
     }
   }

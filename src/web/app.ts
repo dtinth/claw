@@ -1,5 +1,6 @@
 /**
- * claw's HTTP surface, built on Hono. Fully stateless — no server-side store.
+ * claw's HTTP surface, built on Hono. All that it keeps is the list of grants and
+ * passes (`access.ts`).
  *
  * Two audiences:
  *  - **You, via the browser** — an encrypted (JWE) session cookie holds the
@@ -31,7 +32,8 @@ import { InvalidFilenameError, type UploadService } from "../storage/upload.ts";
 import type { EventForwarder } from "../event_forwarder.ts";
 import { parseUsageReport, renderUsageHtml, usageSectionHtml } from "./usage.ts";
 import { parseIssueCommentEvent, verifyWebhookSignature } from "../webhook.ts";
-import { type ClawGrant, ClawJwtError, createClawJwt, verifyClawJwt } from "../jwt.ts";
+import { type ClawGrant, ClawJwtError, type CreateClawJwtParams } from "../jwt.ts";
+import type { AccessList } from "../access.ts";
 import { createGrantRequestStore, GrantRequestError } from "../grant_requests.ts";
 import { type DraftInput, type DraftTarget, parseDraftParams } from "../draft.ts";
 import {
@@ -44,6 +46,7 @@ import {
 import { codeChallenge, generateCodeVerifier } from "../pkce.ts";
 import { escapeHtml, jsonForScript, layout } from "./html.ts";
 import { createGitHubProxy, type GitHubProxyDeps } from "../github/proxy.ts";
+import { accessPageRoutes, accessProblem } from "./access_page.ts";
 import { commentPassRoutes } from "./comment_passes.ts";
 
 const SESSION_COOKIE = "claw_session";
@@ -55,6 +58,8 @@ const SESSION_TTL_SECONDS = 3 * 24 * 60 * 60; // 3 days — you re-authenticate 
 export interface AppDeps {
   config: Config;
   github: GitHubClient;
+  /** The list of grants and passes. */
+  access: AccessList;
   /** Optional Grist client enabling the webhook relay and comment polling. */
   grist?: GristClient;
   /** Optional upload service enabling `/api/upload`. */
@@ -77,15 +82,13 @@ function randomToken(): string {
 }
 
 export function createApp(deps: AppDeps) {
-  const { config, github, grist, uploads, forwarder } = deps;
+  const { config, github, access, grist, uploads, forwarder } = deps;
   // The sidebar's own data is loaded async by its script, so this is just a
   // static skeleton — safe to build once and hand to every session-gated
   // layout() call, never to a logged-out one.
   const sidebarForSession = grist ? usageSectionHtml() + sidebarHtml() : undefined;
   const secure = config.baseUrl.startsWith("https://");
   const redirectUri = `${config.baseUrl}/auth/callback`;
-  // The one deliberate exception to this app being otherwise fully
-  // stateless (see the header comment) — see grant_requests.ts for why.
   const grantRequests = createGrantRequestStore();
 
   const app = new Hono<{ Variables: Variables }>();
@@ -167,6 +170,32 @@ export function createApp(deps: AppDeps) {
     }
   }
 
+  /** The grant behind an agent's request, or the answer that refuses it. */
+  async function grantOf(c: Context): Promise<ClawGrant | Response> {
+    const jwt = bearer(c.req.header("authorization"));
+    if (!jwt) return c.json({ error: "missing bearer token" }, 401);
+    try {
+      return await access.checkGrant(jwt);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`claw: refused a grant: ${message}`);
+      // A 401 tells the agent to give up. With a 500 it tries again.
+      return c.json({ error: message }, error instanceof ClawJwtError ? 401 : 500);
+    }
+  }
+
+  /** Gets a GitHub token for a grant, and notes that in the list. */
+  async function mintToken(grant: ClawGrant, handedOut: boolean) {
+    try {
+      const token = await github.mintRepoToken(grant.repo, grant.permissions);
+      access.tokenMade(grant, handedOut ? token.expiresAt : undefined);
+      return token;
+    } catch (error) {
+      access.tokenRefused(grant, error);
+      throw error;
+    }
+  }
+
   // --- health -------------------------------------------------------------
 
   app.get("/healthz", (c) => c.text("ok"));
@@ -185,11 +214,23 @@ export function createApp(deps: AppDeps) {
     return c.html(
       layout(
         "claw — dashboard",
-        dashboard(session),
+        dashboard(session, accessProblem(access)),
         sidebarForSession,
       ),
     );
   });
+
+  // --- the list of grants and passes --------------------------------------
+
+  app.route(
+    "/",
+    accessPageRoutes({
+      access,
+      baseUrl: config.baseUrl,
+      requireSession,
+      sidebar: sidebarForSession,
+    }),
+  );
 
   // --- mint a claw JWT: its own page, so the home page stays minimal ------
   // (mobile: the sidebar is the point of the home page, so the main content
@@ -234,13 +275,8 @@ export function createApp(deps: AppDeps) {
   // --- agent API: claw usage-report submits a Claude usage snapshot -------
 
   app.post("/api/usage-report", async (c) => {
-    const jwt = bearer(c.req.header("authorization"));
-    if (!jwt) return c.json({ error: "missing bearer token" }, 401);
-    try {
-      await verifyClawJwt(jwt, config.jwtSecret);
-    } catch (error) {
-      return c.json({ error: error instanceof Error ? error.message : String(error) }, 401);
-    }
+    const grant = await grantOf(c);
+    if (grant instanceof Response) return grant;
     if (!grist) return c.json({ error: "comment relay is not configured" }, 503);
 
     let body: unknown;
@@ -374,9 +410,9 @@ export function createApp(deps: AppDeps) {
       }
       const unitSeconds = unit === "minutes" ? 60 : unit === "hours" ? 3600 : 86400;
       const ttlSeconds = Math.round(amount * unitSeconds);
-      const params: Parameters<typeof createClawJwt>[0] = { repo, permissions, ttlSeconds };
+      const params: CreateClawJwtParams = { repo, permissions, ttlSeconds };
       if (label) params.label = label;
-      const jwt = await createClawJwt(params, config.jwtSecret);
+      const { jwt } = await access.makeGrant(params);
       return c.html(
         layout(
           "claw — token minted",
@@ -458,16 +494,18 @@ export function createApp(deps: AppDeps) {
         404,
       );
     }
-    const token = await createClawJwt(
-      {
+    let made;
+    try {
+      made = await access.makeGrant({
         repo: summary.repo,
         permissions: CODING_AGENT_PRESET_PERMISSIONS,
         ttlSeconds: GRANT_REQUEST_TTL_SECONDS,
         ...(summary.reason ? { label: summary.reason } : {}),
-      },
-      config.jwtSecret,
-    );
-    const grant = await verifyClawJwt(token, config.jwtSecret);
+      });
+    } catch (error) {
+      return c.html(errorBlock(error instanceof Error ? error.message : String(error)), 500);
+    }
+    const { jwt: token, grant } = made;
     grantRequests.approve(code, { token, expiresAt: grant.expiresAt.toISOString() });
     return c.html(grantRequestApprovedHtml(summary.repo));
   });
@@ -475,13 +513,11 @@ export function createApp(deps: AppDeps) {
   // --- agent API: exchange claw JWT for an installation token -------------
 
   app.post("/api/token", async (c) => {
-    const jwt = bearer(c.req.header("authorization"));
-    if (!jwt) return c.json({ error: "missing bearer token" }, 401);
+    const grant = await grantOf(c);
+    if (grant instanceof Response) return grant;
     try {
-      const grant = await verifyClawJwt(jwt, config.jwtSecret);
-      const token = await github.mintRepoToken(grant.repo, grant.permissions);
-      // Audit log: there is no revocation list, so every exchange is recorded
-      // (by jti) to the console for after-the-fact traceability.
+      const token = await mintToken(grant, true);
+      // Audit log, by jti, which is also the grant's id in the list.
       console.log(formatExchangeLog(grant, token.expiresAt));
       return c.json({
         token: token.token,
@@ -492,9 +528,6 @@ export function createApp(deps: AppDeps) {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.warn(`claw token-exchange rejected: ${message}`);
-      if (error instanceof ClawJwtError) {
-        return c.json({ error: error.message }, 401);
-      }
       // 500 not 502: Cloudflare masks origin 502/504 with its own error page.
       return c.json({ error: message }, 500);
     }
@@ -508,8 +541,8 @@ export function createApp(deps: AppDeps) {
   // collide with the dashboard's own routes.
 
   const githubProxy = createGitHubProxy({
-    verifyGrant: (jwt) => verifyClawJwt(jwt, config.jwtSecret),
-    mintRepoToken: (repo, permissions) => github.mintRepoToken(repo, permissions),
+    verifyGrant: (jwt) => access.checkGrant(jwt),
+    mintToken: (grant) => mintToken(grant, false),
     publicBaseUrl: config.baseUrl,
     ...deps.githubProxy,
   });
@@ -574,21 +607,15 @@ export function createApp(deps: AppDeps) {
     return c.json({ ok: true, comment_id: record.Comment_ID }, 202);
   });
 
-  // --- the hub's API: comment as the bot on one issue, see passes.ts ------
+  // --- the hub's API: comment as the bot on one issue, see comment_passes.ts
 
-  app.route("/", commentPassRoutes({ config, github }));
+  app.route("/", commentPassRoutes({ config, github, access }));
 
   // --- agent API: poll relayed comments for the JWT's repo ----------------
 
   app.get("/api/comments", async (c) => {
-    const jwt = bearer(c.req.header("authorization"));
-    if (!jwt) return c.json({ error: "missing bearer token" }, 401);
-    let grant;
-    try {
-      grant = await verifyClawJwt(jwt, config.jwtSecret);
-    } catch (error) {
-      return c.json({ error: error instanceof Error ? error.message : String(error) }, 401);
-    }
+    const grant = await grantOf(c);
+    if (grant instanceof Response) return grant;
     if (!grist) return c.json({ error: "comment relay is not configured" }, 503);
 
     // Repo is fixed to the JWT's scope; issue and authors are optional filters.
@@ -617,13 +644,8 @@ export function createApp(deps: AppDeps) {
   // --- agent API: upload a file to public, IPFS-addressed storage ---------
 
   app.post("/api/upload", async (c) => {
-    const jwt = bearer(c.req.header("authorization"));
-    if (!jwt) return c.json({ error: "missing bearer token" }, 401);
-    try {
-      await verifyClawJwt(jwt, config.jwtSecret);
-    } catch (error) {
-      return c.json({ error: error instanceof Error ? error.message : String(error) }, 401);
-    }
+    const grant = await grantOf(c);
+    if (grant instanceof Response) return grant;
     if (!uploads) return c.json({ error: "upload storage is not configured" }, 503);
 
     const form = await c.req.parseBody();
@@ -999,12 +1021,14 @@ function grantApproveScript(): string {
 </script>`;
 }
 
-function dashboard(session: Session): string {
+function dashboard(session: Session, problem: string): string {
   return `
   <p>Signed in as <strong>@${escapeHtml(session.login)}</strong>.
     <form class="inline" method="post" action="/auth/logout"><button type="submit" class="link-button">Log out</button></form>
   </p>
-  <p><a href="/mint" class="btn-link">Mint a new JWT →</a></p>
+  ${problem}
+  <p><a href="/mint" class="btn-link">Mint a new JWT →</a>
+    <a href="/access" class="btn-link">Grants and passes →</a></p>
   <div class="row">
     <input id="grant_code" type="text" maxlength="6" placeholder="6-char code"
       autocomplete="off" style="text-transform:uppercase">
@@ -1093,7 +1117,8 @@ function mintedTokenPage(
   <div class="card">
     <p class="ok"><strong>JWT minted</strong> for <code>${escapeHtml(repo)}</code>
       (${escapeHtml(perms)}), valid ~${escapeHtml(days)} days.</p>
-    <p>Hand this to your coding agent. It never expires early and cannot be recovered later — copy it now.</p>
+    <p>Hand this to your coding agent. It cannot be recovered later, so copy it now. You can cancel it under
+      <a href="/access">Grants and passes</a>.</p>
     <div class="copy-row">
       <input id="jwt-value" type="text" readonly value="${escapeHtml(jwt)}"
         onclick="this.select()" onfocus="this.select()">

@@ -32,8 +32,7 @@
  * (one query can touch any node by id), so it is forwarded as-is and left to
  * the token's own scope.
  */
-import type { ClawGrant } from "../jwt.ts";
-import type { Permissions } from "../permissions.ts";
+import { type ClawGrant, ClawJwtError } from "../jwt.ts";
 import { formatPermissions } from "../permissions.ts";
 import type { InstallationToken } from "./client.ts";
 
@@ -96,10 +95,10 @@ const DROPPED_RESPONSE_HEADERS = new Set([
 
 /** Dependencies for {@link createGitHubProxy}. */
 export interface GitHubProxyDeps {
-  /** Verify a claw JWT. Must throw on an invalid or expired token. */
+  /** Check a claw JWT. Must throw a ClawJwtError on one that isn't valid (any more). */
   verifyGrant(jwt: string): Promise<ClawGrant>;
-  /** Mint a repo-scoped installation token. */
-  mintRepoToken(repo: string, permissions: Permissions): Promise<InstallationToken>;
+  /** Mint an installation token for the grant's repository and permissions. */
+  mintToken(grant: ClawGrant): Promise<InstallationToken>;
   /** claw's own public base URL; used to rewrite `Link`/`Location` headers. */
   publicBaseUrl: string;
   /** Injectable fetch for upstream requests (defaults to the global). */
@@ -196,7 +195,7 @@ export function createGitHubProxy(deps: GitHubProxyDeps): GitHubProxy {
     for (const [jti, entry] of tokenCache) {
       if (!isFresh(entry)) tokenCache.delete(jti);
     }
-    const minted = await deps.mintRepoToken(grant.repo, grant.permissions);
+    const minted = await deps.mintToken(grant);
     tokenCache.set(grant.jti, minted);
     log(
       [
@@ -357,7 +356,8 @@ export function createGitHubProxy(deps: GitHubProxyDeps): GitHubProxy {
       try {
         grant = await deps.verifyGrant(jwt);
       } catch (error) {
-        return fail(401, error instanceof Error ? error.message : String(error));
+        const status = error instanceof ClawJwtError ? 401 : 500;
+        return fail(status, error instanceof Error ? error.message : String(error));
       }
 
       let token: string;

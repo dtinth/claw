@@ -34,7 +34,7 @@ function setup(
       jwt === "good.jwt"
         ? Promise.resolve(GRANT)
         : Promise.reject(new ClawJwtError("invalid token: signature mismatch")),
-    mintRepoToken: (repo, permissions) => {
+    mintToken: ({ repo, permissions }) => {
       mints.push({ repo, permissions });
       return Promise.resolve({
         token: `ghs_minted_${mints.length}`,
@@ -165,7 +165,7 @@ Deno.test("proxy: git gets a Basic challenge on 401, so it asks its credential h
 
 Deno.test("proxy: a mint failure is a 500 (not 502, which Cloudflare masks)", async () => {
   const { proxy } = setup(undefined, {
-    mintRepoToken: () => Promise.reject(new Error("app is not installed on dtinth/claw")),
+    mintToken: () => Promise.reject(new Error("app is not installed on dtinth/claw")),
   });
   const res = await handle(
     proxy,
