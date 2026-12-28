@@ -1,7 +1,9 @@
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { createHmac } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { createApp } from "./app.ts";
-import { createClawJwt, verifyClawJwt } from "../jwt.ts";
+import { AccessList } from "../access.ts";
+import { type CreateClawJwtParams, verifyClawJwt } from "../jwt.ts";
 import { encodeSession } from "../session.ts";
 import type { Config } from "../config.ts";
 import type { GitHubClient } from "../github/client.ts";
@@ -25,8 +27,19 @@ const config: Config = {
   grist: undefined,
   uploadStorage: undefined,
   eventForward: undefined,
-  commentPasses: undefined,
+  dataDir: "unused-in-web-tests",
 };
+
+const memoryList = (now?: () => number) =>
+  new AccessList({
+    jwtSecret: config.jwtSecret,
+    open: () => new DatabaseSync(":memory:"),
+    ...(now ? { now } : {}),
+  });
+
+/** The list that every app here uses, unless a test brings its own. */
+const access = memoryList();
+const makeGrant = async (params: CreateClawJwtParams) => (await access.makeGrant(params)).jwt;
 
 /** A GitHub client fake; override individual methods per test. */
 function fakeGitHub(overrides: Partial<GitHubClient> = {}): GitHubClient {
@@ -47,6 +60,7 @@ function fakeGitHub(overrides: Partial<GitHubClient> = {}): GitHubClient {
 }
 
 interface AppExtras {
+  access?: AccessList;
   config?: Config;
   grist?: GristClient;
   uploads?: UploadService;
@@ -57,6 +71,7 @@ function makeApp(github: GitHubClient, extras: AppExtras = {}) {
   return createApp({
     config: extras.config ?? config,
     github,
+    access: extras.access ?? access,
     ...(extras.grist ? { grist: extras.grist } : {}),
     ...(extras.uploads ? { uploads: extras.uploads } : {}),
     ...(extras.forwarder ? { forwarder: extras.forwarder } : {}),
@@ -291,10 +306,11 @@ Deno.test("POST /api/usage-report upserts the snapshot for a valid claw JWT", as
       return Promise.resolve();
     },
   });
-  const jwt = await createClawJwt(
-    { repo: "dtinth/claw", permissions: { issues: "read" }, ttlSeconds: 3600 },
-    config.jwtSecret,
-  );
+  const jwt = await makeGrant({
+    repo: "dtinth/claw",
+    permissions: { issues: "read" },
+    ttlSeconds: 3600,
+  });
   const res = await makeApp(fakeGitHub(), { grist }).request("/api/usage-report", {
     method: "POST",
     headers: { authorization: `Bearer ${jwt}`, "content-type": "application/json" },
@@ -328,10 +344,11 @@ Deno.test("POST /api/usage-report rejects an invalid token with 401", async () =
 });
 
 Deno.test("POST /api/usage-report returns 503 when the relay is not configured", async () => {
-  const jwt = await createClawJwt(
-    { repo: "dtinth/claw", permissions: { issues: "read" }, ttlSeconds: 3600 },
-    config.jwtSecret,
-  );
+  const jwt = await makeGrant({
+    repo: "dtinth/claw",
+    permissions: { issues: "read" },
+    ttlSeconds: 3600,
+  });
   const res = await makeApp(fakeGitHub()).request("/api/usage-report", {
     method: "POST",
     headers: { authorization: `Bearer ${jwt}`, "content-type": "application/json" },
@@ -341,10 +358,11 @@ Deno.test("POST /api/usage-report returns 503 when the relay is not configured",
 });
 
 Deno.test("POST /api/usage-report returns 400 on a malformed body", async () => {
-  const jwt = await createClawJwt(
-    { repo: "dtinth/claw", permissions: { issues: "read" }, ttlSeconds: 3600 },
-    config.jwtSecret,
-  );
+  const jwt = await makeGrant({
+    repo: "dtinth/claw",
+    permissions: { issues: "read" },
+    ttlSeconds: 3600,
+  });
   const res = await makeApp(fakeGitHub(), { grist: fakeGrist() }).request("/api/usage-report", {
     method: "POST",
     headers: { authorization: `Bearer ${jwt}`, "content-type": "application/json" },
@@ -373,10 +391,11 @@ Deno.test("POST /api/token exchanges a claw JWT for an installation token", asyn
       });
     },
   });
-  const jwt = await createClawJwt(
-    { repo: "dtinth/claw", permissions: { contents: "read", issues: "write" }, ttlSeconds: 3600 },
-    config.jwtSecret,
-  );
+  const jwt = await makeGrant({
+    repo: "dtinth/claw",
+    permissions: { contents: "read", issues: "write" },
+    ttlSeconds: 3600,
+  });
   const res = await makeApp(github).request("/api/token", {
     method: "POST",
     headers: { authorization: `Bearer ${jwt}` },
@@ -398,10 +417,12 @@ Deno.test("POST /api/token logs each exchange with the JWT id (jti)", async () =
         permissions: perms,
       }),
   });
-  const jwt = await createClawJwt(
-    { repo: "dtinth/claw", permissions: { contents: "read" }, ttlSeconds: 3600, label: "agent-x" },
-    config.jwtSecret,
-  );
+  const jwt = await makeGrant({
+    repo: "dtinth/claw",
+    permissions: { contents: "read" },
+    ttlSeconds: 3600,
+    label: "agent-x",
+  });
   const grant = await verifyClawJwt(jwt, config.jwtSecret);
 
   const logs: string[] = [];
@@ -1187,10 +1208,11 @@ Deno.test("GET /api/comments returns comments filtered by JWT repo, issue and au
       return Promise.resolve([sample]);
     },
   });
-  const jwt = await createClawJwt(
-    { repo: "bemusic/bemuse", permissions: { issues: "read" }, ttlSeconds: 3600 },
-    config.jwtSecret,
-  );
+  const jwt = await makeGrant({
+    repo: "bemusic/bemuse",
+    permissions: { issues: "read" },
+    ttlSeconds: 3600,
+  });
   const res = await makeApp(fakeGitHub(), { grist }).request(
     "/api/comments?issue=844&authors=dtinth,alice",
     { headers: { authorization: `Bearer ${jwt}` } },
@@ -1207,10 +1229,7 @@ Deno.test("GET /api/comments rejects a missing token with 401", async () => {
 });
 
 Deno.test("GET /api/comments returns 503 when the relay is not configured", async () => {
-  const jwt = await createClawJwt(
-    { repo: "o/r", permissions: { issues: "read" }, ttlSeconds: 3600 },
-    config.jwtSecret,
-  );
+  const jwt = await makeGrant({ repo: "o/r", permissions: { issues: "read" }, ttlSeconds: 3600 });
   const res = await makeApp(fakeGitHub()).request("/api/comments", {
     headers: { authorization: `Bearer ${jwt}` },
   });
@@ -1220,10 +1239,7 @@ Deno.test("GET /api/comments returns 503 when the relay is not configured", asyn
 // --- POST /api/upload -------------------------------------------------------
 
 async function uploadJwt(repo = "o/r") {
-  return await createClawJwt(
-    { repo, permissions: { issues: "read" }, ttlSeconds: 3600 },
-    config.jwtSecret,
-  );
+  return await makeGrant({ repo, permissions: { issues: "read" }, ttlSeconds: 3600 });
 }
 
 function uploadForm(filename: string, contents: string): FormData {
@@ -1433,6 +1449,7 @@ function proxyApp() {
   const upstream: { url: string; auth: string | null }[] = [];
   const app = createApp({
     config,
+    access,
     github: fakeGitHub({
       mintRepoToken: (repo, permissions) =>
         Promise.resolve({
@@ -1457,10 +1474,7 @@ function proxyApp() {
 }
 
 async function proxyJwt(repo = "dtinth/claw") {
-  return await createClawJwt(
-    { repo, permissions: { contents: "write" }, ttlSeconds: 3600 },
-    config.jwtSecret,
-  );
+  return await makeGrant({ repo, permissions: { contents: "write" }, ttlSeconds: 3600 });
 }
 
 Deno.test("proxy routes: gh's REST, GraphQL and uploads paths reach the proxy", async () => {

@@ -1,10 +1,9 @@
 /**
  * The in-memory store behind `claw request-grant`/`claw await-grant` — lets an
  * agent self-serve a claw JWT for a repo that has no grant yet, without you
- * having to mint one by hand. This is claw's one deliberate exception to
- * being otherwise fully stateless (see `web/app.ts`'s header comment):
- * nothing here is written to disk, and the store is capped so it can't grow
- * unbounded.
+ * having to mint one by hand. Nothing here is written to
+ * disk, and the store is capped so it can't grow unbounded. Once approved, the
+ * grant itself is in the list (`access.ts`).
  *
  * PKCE-shaped split, driven by the request having to be postable in public
  * (e.g. a GitHub comment) without that becoming a way to steal the resulting

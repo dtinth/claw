@@ -27,7 +27,7 @@ and [bemusic/bemuse#844](https://github.com/bemusic/bemuse/issues/844).
 
 ## What it does
 
-claw is four things working together.
+claw is five things working together.
 
 ### The web dashboard
 
@@ -64,6 +64,16 @@ repositories while every agent shares the same GitHub identity.
   installation token and forwards the request. See
   [Proxy mode](#proxy-mode-claude-code-on-the-web-and-claude-duet).
 
+### Grants and passes
+
+claw keeps a list of what gives long-lived access, on the dashboard under **Grants and passes**: each agent's grant for a repository, and each issue where the [hub](https://github.com/dtinth/hub) may comment as the bot.
+
+- **What it shows:** when each one was made and last used, when a grant last made a GitHub token, and a log.
+- **Cancel** works from the next request on. A GitHub token that `claw token` or `claw exec` already got outside [proxy mode](#proxy-mode-claude-code-on-the-web-and-claude-duet) goes on working until it ends, within an hour, and the page says when.
+- **A cancelled issue stays cancelled.** The hub can't get a new pass for it until I press **Allow again**.
+- **What it keeps:** ids and hashes, so a copy of the file opens nothing. The log has the newest 10,000 events: tokens made, comments posted, grants approved, and what was cancelled. It has no comment text.
+- **Grants from before 2027** go on working until they expire, and join the list the first time that they are used. Remove `LISTED_SINCE` in `src/access.ts` after that, from the middle of January 2027.
+
 ### The CLI
 
 The piece of code my coding agent actually runs, to talk to the token
@@ -97,7 +107,7 @@ All configuration comes from environment variables:
 | `GRIST_TABLE_ID` | — | Grist table name. Default `Comments`. |
 | `EVENT_FORWARD_URL` | — | Address of a service that gets a copy of every GitHub event, e.g. `https://hub.example.com/events/github`. Needs `GITHUB_WEBHOOK_SECRET`. |
 | `EVENT_FORWARD_SECRET` | — | Signs each forwarded event. The service checks it like a GitHub webhook secret. Required when `EVENT_FORWARD_URL` is set. |
-| `PASS_SECRET` | — | Signs [comment passes](#comment-passes), at least 32 characters and different from the other secrets. Needs the `EVENT_FORWARD_*` pair. Changing it cancels every pass, and grants keep working. |
+| `DATA_DIR` | — | Directory for the list of [grants and passes](#grants-and-passes). Default `data`, and `/data` in the Docker image. |
 | `UPLOAD_STORAGE_ENDPOINT` | — | S3-compatible endpoint URL, e.g. `https://s3.example.com`. Enables `/api/upload` together with the rest of the `UPLOAD_STORAGE_*` vars. |
 | `UPLOAD_STORAGE_BUCKET` | — | Bucket name. Required when `UPLOAD_STORAGE_ENDPOINT` is set. |
 | `UPLOAD_STORAGE_ACCESS_KEY_ID` | — | Access key id. Required when `UPLOAD_STORAGE_ENDPOINT` is set. |
@@ -118,7 +128,7 @@ A GitHub App sends its webhooks to one address, and that is claw. With `EVENT_FO
 
 An agent's grant ends after 14 days at most, and it covers a whole repository. A conversation with an agent should outlast that. So the service that gets the events can hold a **pass** for one issue or pull request, which allows comments there, as the bot, and nothing else.
 
-- **It has no expiry,** and claw keeps no list. Change `PASS_SECRET` to cancel them all.
+- **It has no expiry,** but I can cancel it, see [Grants and passes](#grants-and-passes).
 - **Only I can have one made.** The service sends my GitHub sign-in along, and claw asks GitHub whose it is.
 - **A pass isn't enough.** Every request is also signed with `EVENT_FORWARD_SECRET`: `X-Hub-Signature-256` holds the HMAC of the path, a line break and the body.
 
@@ -296,7 +306,7 @@ anything is minted:
 
 `Link` and `Location` headers, and `upload_url` in JSON bodies, are rewritten
 to point back at the claw host so pagination and release uploads keep
-working. Every write (any non-`GET` except git fetches) is logged with the
+working. Every write (any non-`GET` except git fetches) is logged to the console with the
 JWT's `jti`, the repo and the status.
 
 
@@ -370,11 +380,21 @@ directly, no installation token minted.
 The repository ships a [`Dockerfile`](Dockerfile). Any platform that builds and
 runs a Docker image works; pushing to `main` triggers a deploy in this setup.
 
-claw is **stateless** — no database, no volume. Your browser session lives in an
-encrypted cookie (3-day expiry, so you re-authenticate every few days), comment
-drafts are just prefilled links, and relayed comments live in Grist. Redeploy
-freely; the only thing lost is your login cookie's validity. (The GitHub
-proxy's installation-token cache is in memory too; it just refills.)
+**Mount a volume at `/data`.** It holds `claw.db`, a SQLite file with the list of [grants and passes](#grants-and-passes).
+
+- **A named volume works as it is.** For a directory of the host, give it to the container's user first: `chown 1993:1993 <directory>`.
+- **Without a volume,** or if claw can't write there, it refuses every grant and pass and says why on the dashboard. The dashboard, the comment relay and event forwarding go on working.
+- **To back it up,** stop claw while the file is copied, which is what "Stop service during backup" does in Dokploy. Or make a copy while it runs, and back that one up:
+
+  ```sh
+  docker exec <container> deno eval 'import { DatabaseSync } from "node:sqlite";
+    new DatabaseSync("/data/claw.db").prepare("VACUUM INTO ?").run("/data/backup.db")'
+  ```
+
+  It wants a name that isn't taken, so remove the last copy first.
+- **An older backup** brings back what was cancelled since, and lacks the grants made since. Look over the list after restoring one.
+
+Everything else can be lost: my browser session lives in an encrypted cookie (3-day expiry), comment drafts are just prefilled links, relayed comments live in Grist, and the GitHub proxy's tokens and pending grant requests are in memory.
 
 ## Development
 
@@ -394,6 +414,7 @@ deno task ci      # fmt --check + lint + check + test (what CI runs)
 | --- | --- |
 | `src/config.ts` | Load and validate configuration from the environment. |
 | `src/permissions.ts` | The delegatable permission catalog and validation. |
+| `src/access.ts` | The list of grants and passes, and the log, in SQLite. |
 | `src/jwt.ts` | Mint and verify intermediary claw JWTs. |
 | `src/session.ts` | Encrypted (JWE) stateless session cookie. |
 | `src/draft.ts` | Parse prefilled comment-draft links. |

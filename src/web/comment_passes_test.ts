@@ -1,21 +1,29 @@
 import { assertEquals, assertStringIncludes } from "@std/assert";
+import { DatabaseSync } from "node:sqlite";
 import type { Config } from "../config.ts";
 import { GitHubApiError, type GitHubClient, type OwnComment } from "../github/client.ts";
-import { createPass, signHubRequest } from "../passes.ts";
+import { AccessList } from "../access.ts";
+import { signHubRequest } from "../hub_request.ts";
 import { signWebhookBody } from "../webhook.ts";
 import { commentPassRoutes } from "./comment_passes.ts";
 
-const PASS_SECRET = "p".repeat(32);
 const REQUEST_SECRET = "shared";
 const config = {
   allowedLogin: "dtinth",
-  commentPasses: { passSecret: PASS_SECRET, requestSecret: REQUEST_SECRET },
+  eventForward: { url: "https://hub.example.com/events/github", secret: REQUEST_SECRET },
 } as Config;
 
+const PLACE = { repo: "dtinth/claw", issue: 5 };
 const AT = "2026-12-27T10:00:00Z";
 
 /** A GitHub with one issue that the bot can comment on. */
-function world(options: { login?: string; fail?: Error; config?: Config } = {}) {
+function world(
+  options: { login?: string; fail?: Error; config?: Config; open?: () => DatabaseSync } = {},
+) {
+  const access = new AccessList({
+    jwtSecret: "jwt-secret",
+    open: options.open ?? (() => new DatabaseSync(":memory:")),
+  });
   const comments: OwnComment[] = [];
   const minted: unknown[] = [];
   const listed: Date[] = [];
@@ -46,7 +54,7 @@ function world(options: { login?: string; fail?: Error; config?: Config } = {}) 
       return Promise.resolve({ ...comment, userId: 2 });
     },
   } as unknown as GitHubClient;
-  const app = commentPassRoutes({ config: options.config ?? config, github });
+  const app = commentPassRoutes({ config: options.config ?? config, github, access });
 
   async function send(path: string, body: unknown, headers: Record<string, string> = {}) {
     const raw = JSON.stringify(body);
@@ -61,7 +69,7 @@ function world(options: { login?: string; fail?: Error; config?: Config } = {}) 
     send("/api/passes", { repo, issue: 5 }, { authorization: "Bearer gho_mine" });
   const comment = (body: Record<string, unknown>, headers = {}) =>
     send("/api/passes/comments", body, headers);
-  return { comments, minted, listed, send, makePass, comment };
+  return { access, comments, minted, listed, send, makePass, comment };
 }
 
 Deno.test("the owner gets a pass, and it comments on its own issue as the bot", async () => {
@@ -98,14 +106,14 @@ Deno.test("a repository without the app is refused when the pass is made", async
 });
 
 Deno.test("a pass without the shared secret posts nothing, and the secret without a pass neither", async () => {
-  const { comment, comments } = world();
-  const pass = await createPass({ repo: "dtinth/claw", issue: 5 }, PASS_SECRET);
+  const { access, comment, comments } = world();
+  const pass = access.makePass(PLACE);
   const body = { pass, body: "x" };
   // Signed the way that events are, so a captured event can't become a comment.
   const asEvent = signWebhookBody(REQUEST_SECRET, JSON.stringify(body));
   assertEquals((await comment(body, { "x-hub-signature-256": asEvent })).status, 401);
   assertEquals((await comment(body, { "x-hub-signature-256": "" })).status, 401);
-  const forged = await createPass({ repo: "dtinth/claw", issue: 5 }, "q".repeat(32));
+  const forged = world().access.makePass(PLACE);
   assertEquals((await comment({ pass: forged, body: "x" })).status, 401);
   assertEquals((await comment({ body: "x" })).status, 400);
   assertEquals((await comment({ pass, body: "  " })).status, 400);
@@ -114,8 +122,8 @@ Deno.test("a pass without the shared secret posts nothing, and the secret withou
 });
 
 Deno.test("a second try finds the comment of the first one", async () => {
-  const { comment, comments, listed } = world();
-  const pass = await createPass({ repo: "dtinth/claw", issue: 5 }, PASS_SECRET);
+  const { access, comment, comments, listed } = world();
+  const pass = access.makePass(PLACE);
   await comment({ pass, body: "One\nTwo" });
   comments[0]!.body = "One\r\nTwo\r\n";
   const again = await comment({ pass, body: "One\nTwo", since: AT });
@@ -127,15 +135,64 @@ Deno.test("a second try finds the comment of the first one", async () => {
 });
 
 Deno.test("a refusal is final, and anything unclear is a 500", async () => {
-  const pass = await createPass({ repo: "dtinth/claw", issue: 5 }, PASS_SECRET);
-  const statusFor = async (fail: Error) =>
-    (await world({ fail }).comment({ pass, body: "x" })).status;
+  const statusFor = async (fail: Error) => {
+    const { access, comment } = world({ fail });
+    return (await comment({ pass: access.makePass(PLACE), body: "x" })).status;
+  };
   assertEquals(await statusFor(new GitHubApiError(403, "locked")), 422);
   assertEquals(await statusFor(new GitHubApiError(502, "bad gateway")), 500);
   assertEquals(await statusFor(new TypeError("connection reset")), 500);
 });
 
-Deno.test("without PASS_SECRET there are no passes", async () => {
-  const { makePass } = world({ config: { ...config, commentPasses: undefined } });
+Deno.test("a cancelled pass posts nothing, and the hub gets no new one until that is allowed", async () => {
+  const { access, comment, comments, makePass } = world();
+  const { pass } = (await makePass()).body;
+  access.cancelPasses(PLACE);
+  assertEquals((await comment({ pass, body: "x" })).status, 401);
+  const again = await makePass();
+  assertEquals(again.status, 403);
+  assertStringIncludes(String(again.body.error), "dtinth/claw#5 were cancelled");
+  assertEquals(comments, []);
+
+  access.allowPasses(PLACE);
+  assertEquals((await comment({ pass, body: "x" })).status, 401); // the old one stays cancelled
+  const { pass: next } = (await makePass()).body;
+  assertEquals((await comment({ pass: next, body: "x" })).status, 201);
+});
+
+Deno.test("a pass that was refused leaves nothing in the list", async () => {
+  const { access, makePass } = world();
+  await makePass("dtinth/other");
+  await makePass("nonsense");
+  assertEquals(access.read().places, []);
+});
+
+Deno.test("the log says where a comment is, or why there is none, and never what it said", async () => {
+  const { access, comment } = world();
+  await comment({ pass: access.makePass(PLACE), body: "the words" });
+  const { log } = access.read().places[0]!;
+  assertEquals(log.map(({ event, url }) => [event, url]), [
+    ["comment", "https://github.com/dtinth/claw/issues/5#issuecomment-100"],
+    ["pass", null],
+  ]);
+  assertEquals(JSON.stringify(log).includes("the words"), false);
+
+  const locked = world({ fail: new GitHubApiError(403, "locked") });
+  await locked.comment({ pass: locked.access.makePass(PLACE), body: "x" });
+  assertStringIncludes(locked.access.read().places[0]!.log[0]!.error ?? "", "locked");
+});
+
+Deno.test("while the list can't be used, the hub is told to try again, so it keeps its pass", async () => {
+  const { comment, makePass } = world({
+    open: () => {
+      throw new Error("/data isn't a volume");
+    },
+  });
+  assertEquals((await comment({ pass: "clawpass_x", body: "x" })).status, 500);
+  assertEquals((await makePass()).status, 500);
+});
+
+Deno.test("without the hub's secret there are no passes", async () => {
+  const { makePass } = world({ config: { ...config, eventForward: undefined } });
   assertEquals((await makePass()).status, 503);
 });

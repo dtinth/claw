@@ -1,9 +1,10 @@
 /**
  * claw — server entry point.
  *
- * Loads configuration from the environment, opens the KV store, builds the
+ * Loads configuration from the environment, opens the list of grants and passes, builds the
  * GitHub client and the Hono app, and starts listening.
  */
+import { openAccessList } from "./access.ts";
 import { loadConfig } from "./config.ts";
 import { createEventForwarder } from "./event_forwarder.ts";
 import { createGitHubClient } from "./github/client.ts";
@@ -20,6 +21,12 @@ export function main(): void {
     clientId: config.clientId,
     clientSecret: config.clientSecret,
   });
+  const access = openAccessList({ dir: config.dataDir, jwtSecret: config.jwtSecret });
+  if (access.problem) {
+    console.error(
+      `claw refuses every grant and pass, because it can't keep a list: ${access.problem}`,
+    );
+  }
   const grist = config.grist ? createGristClient(config.grist) : undefined;
   const uploads = config.uploadStorage
     ? createUploadService({
@@ -37,6 +44,7 @@ export function main(): void {
   const app = createApp({
     config,
     github,
+    access,
     ...(grist ? { grist } : {}),
     ...(uploads ? { uploads } : {}),
     ...(forwarder ? { forwarder } : {}),

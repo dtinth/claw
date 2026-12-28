@@ -169,6 +169,15 @@ const STYLE = `
     padding: 1rem; margin: 1rem 0; background: var(--bg-base); box-shadow: var(--shadow-offset);
   }
   .ok { color: var(--ok); } .warn { color: var(--warn); }
+  .access-head { display: flex; gap: 1rem; align-items: center; justify-content: space-between; }
+  .access-head strong { overflow-wrap: anywhere; min-width: 0; }
+  .access-head button { white-space: nowrap; }
+  .access-card p { margin: .5rem 0; }
+  .facts { display: grid; grid-template-columns: max-content 1fr; gap: .1rem 1rem; margin: .5rem 0; }
+  .facts dt { color: var(--fg-muted); }
+  .facts dd { margin: 0; }
+  .access-log { margin: .5rem 0 0; padding-left: 1.2rem; overflow-wrap: anywhere; }
+  .access-card summary, .ended summary { cursor: pointer; color: var(--fg-muted); }
   .copy-row { display: flex; gap: .5rem; align-items: center; }
   .copy-row input[type=text] {
     font-family: var(--font-mono);

@@ -12,10 +12,16 @@ RUN deno install
 COPY . .
 RUN deno cache src/main.ts
 
+# The list of grants and passes. Mount a volume here: without one, claw refuses to keep the list. A
+# new volume takes over the owner of this directory. No VOLUME line, because Docker would then make
+# a nameless volume that is lost with the next deploy.
+ENV DATA_DIR=/data
+RUN mkdir /data && chown deno:deno /data
+
 USER deno
 
-# claw is stateless — no volume needed. The platform typically injects PORT;
+# The platform typically injects PORT;
 # claw defaults to 8000 otherwise.
 EXPOSE 8000
 
-CMD ["run", "--allow-net", "--allow-env", "--allow-sys", "--allow-read", "src/main.ts"]
+CMD ["run", "--allow-net", "--allow-env", "--allow-sys", "--allow-read", "--allow-write=/data", "src/main.ts"]
